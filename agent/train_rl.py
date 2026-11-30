@@ -25,6 +25,7 @@ ROLLOUT_STEPS_PER_UPDATE = 10
 TOTAL_UPDATES = 100_000
 CHECKPOINT_INTERVAL = 250
 LOG_INTERVAL = 10
+PRETRAINED_NOISE_STD = 0.2
 DEVICE = get_device()
 
 
@@ -36,6 +37,8 @@ def train():
     if os.path.isfile(supervised_checkpoint):
         print(f"Loading pretrained supervised weights from: {supervised_checkpoint}")
         load_checkpoint(supervised_checkpoint, value_net=value_vit, device=DEVICE)
+        value_vit.reset_sigma(std_init=PRETRAINED_NOISE_STD)
+        value_vit.reset_noise()
 
     agent = ValueIterationAgent(model=value_vit, device=DEVICE, dtype=torch.bfloat16, gamma=GAMMA)
 

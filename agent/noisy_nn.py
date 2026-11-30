@@ -14,6 +14,7 @@ class NoisyLinear(nn.Module):
         self.in_features = in_features
         self.out_features = out_features
         self.std_init = std_init
+        self.use_noise: bool = True
 
         self.weight_mu = nn.Parameter(torch.empty(out_features, in_features))
         self.weight_sigma = nn.Parameter(torch.empty(out_features, in_features))
@@ -26,19 +27,24 @@ class NoisyLinear(nn.Module):
         self.reset_parameters()
         self.reset_noise()
 
+    def reset_sigma(self, std_init: float | None = None):
+        """Re-initializes learnable noise standard deviation parameters."""
+        std = self.std_init if std_init is None else std_init
+        self.weight_sigma.data.fill_(std / math.sqrt(self.in_features))
+        self.bias_sigma.data.fill_(std / math.sqrt(self.out_features))
+
     def reset_parameters(self):
         mu_range = 1 / math.sqrt(self.in_features)
         self.weight_mu.data.uniform_(-mu_range, mu_range)
-        self.weight_sigma.data.fill_(self.std_init / math.sqrt(self.in_features))
         self.bias_mu.data.uniform_(-mu_range, mu_range)
-        self.bias_sigma.data.fill_(self.std_init / math.sqrt(self.out_features))
+        self.reset_sigma()
 
     def reset_noise(self):
         self.weight_epsilon.normal_()
         self.bias_epsilon.normal_()
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if self.training:
+        if self.training and self.use_noise:
             weight = self.weight_mu + self.weight_sigma * self.weight_epsilon
             bias = self.bias_mu + self.bias_sigma * self.bias_epsilon
         else:

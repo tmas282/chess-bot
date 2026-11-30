@@ -35,6 +35,18 @@ class ValueViT(nn.Module):
             if isinstance(module, NoisyLinear):
                 module.reset_noise()
 
+    def set_noise(self, enabled: bool):
+        """Enables or disables NoisyLinear exploration noise during training."""
+        for module in self.modules():
+            if isinstance(module, NoisyLinear):
+                module.use_noise = enabled
+
+    def reset_sigma(self, std_init: float | None = None):
+        """Re-initializes noise standard deviation across all NoisyLinear layers."""
+        for module in self.modules():
+            if isinstance(module, NoisyLinear):
+                module.reset_sigma(std_init=std_init)
+
     def forward(self, x):
         B = x.size(0)
         x = self.patch_embedding(x)

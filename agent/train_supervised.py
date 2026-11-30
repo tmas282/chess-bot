@@ -196,6 +196,7 @@ def train():
     print(f"Dataset split: {train_size:,} train samples | {val_size:,} validation samples")
 
     model = ValueViT().to(DEVICE).to(DTYPE)
+    model.set_noise(False)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     loss_fn = nn.MSELoss()
 
@@ -208,7 +209,6 @@ def train():
             states = states.to(DEVICE, non_blocking=True)
             targets_batch = targets_batch.to(DEVICE, non_blocking=True)
 
-            model.reset_noise()
             preds = model(states)
             loss = loss_fn(preds, targets_batch)
 
