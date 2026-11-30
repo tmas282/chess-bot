@@ -47,7 +47,14 @@ class ValueViT(nn.Module):
             if isinstance(module, NoisyLinear):
                 module.reset_sigma(std_init=std_init)
 
+    @torch.amp.autocast( # pyright: ignore[reportPrivateImportUsage]
+        device_type="cuda",
+        dtype=torch.bfloat16,
+        enabled=torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
+    )
     def forward(self, x):
+        if not x.is_floating_point():
+            x = x.float()
         B = x.size(0)
         x = self.patch_embedding(x)
         cls_tokens = self.cls_token.expand(B, -1, -1)
@@ -56,4 +63,4 @@ class ValueViT(nn.Module):
         for block in self.transformer_blocks:
             x = block(x)
         x_0 = x[:, 0]  # CLS token
-        return self.mlp_value_func(x_0)
+        return self.mlp_value_func(x_0).float()

@@ -39,7 +39,7 @@ class ChessEnvironment:
     def board_to_tensor(
         board: chess.Board,
         device: torch.device | str | None = None,
-        dtype: torch.dtype = torch.bfloat16,
+        dtype: torch.dtype = torch.uint8,
     ) -> torch.Tensor:
         """
         Encodes board state into a (17, 8, 8) tensor via early fusion:
@@ -54,24 +54,24 @@ class ChessEnvironment:
         if device is None:
             device = get_device()
 
-        planes = np.zeros((17, 64), dtype=np.float32)
+        planes = np.zeros((17, 64), dtype=np.uint8)
 
         for piece_type in range(1, 7):
             for sq in board.pieces(piece_type, chess.WHITE):
-                planes[piece_type - 1, sq] = 1.0
+                planes[piece_type - 1, sq] = 1
             for sq in board.pieces(piece_type, chess.BLACK):
-                planes[piece_type + 5, sq] = 1.0
+                planes[piece_type + 5, sq] = 1
 
         if board.turn == chess.WHITE:
-            planes[12, :] = 1.0
+            planes[12, :] = 1
         if board.has_queenside_castling_rights(chess.WHITE):
-            planes[13, :] = 1.0
+            planes[13, :] = 1
         if board.has_kingside_castling_rights(chess.WHITE):
-            planes[14, :] = 1.0
+            planes[14, :] = 1
         if board.has_queenside_castling_rights(chess.BLACK):
-            planes[15, :] = 1.0
+            planes[15, :] = 1
         if board.has_kingside_castling_rights(chess.BLACK):
-            planes[16, :] = 1.0
+            planes[16, :] = 1
 
         planes = np.reshape(planes, shape=(17, 8, 8))
         return torch.tensor(planes, device=device, dtype=dtype)
@@ -79,7 +79,7 @@ class ChessEnvironment:
     def __init__(
         self,
         device: torch.device | str | None = None,
-        dtype: torch.dtype = torch.bfloat16,
+        dtype: torch.dtype = torch.uint8,
         fen: str | None = chess.STARTING_FEN,
         gamma: float = DEFAULT_GAMMA,
     ):

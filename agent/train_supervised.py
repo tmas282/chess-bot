@@ -27,7 +27,6 @@ CHECKPOINT_DIR = "checkpoints"
 WIN_REWARD = ChessEnvironment.WIN_REWARD
 LICHESS_CP_SCALE = 543.0  # Lichess empirical curve (https://lichess.org/page/accuracy)
 MAX_CP_SAMPLES = 3_000_000
-DTYPE = torch.bfloat16
 DEVICE = get_device()
 
 
@@ -144,18 +143,17 @@ class ChessValueDataset(Dataset):
     with White-centric expected value targets.
     """
 
-    def __init__(self, fens: list[str], targets: list[float], dtype: torch.dtype = DTYPE):
+    def __init__(self, fens: list[str], targets: list[float]):
         self.fens = fens
         self.targets = targets
-        self.dtype = dtype
 
     def __len__(self) -> int:
         return len(self.fens)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         board = chess.Board(self.fens[idx])
-        state_tensor = ChessEnvironment.board_to_tensor(board, device="cpu", dtype=self.dtype)
-        target_tensor = torch.tensor([self.targets[idx]], dtype=self.dtype)
+        state_tensor = ChessEnvironment.board_to_tensor(board, device="cpu")
+        target_tensor = torch.tensor([self.targets[idx]], dtype=torch.float32)
         return state_tensor, target_tensor
 
 
@@ -163,11 +161,11 @@ class ChessValueDataset(Dataset):
 # Training
 # =============================================================================
 def train():
-    print(f"=== Starting Supervised Pretraining on {DEVICE} ({DTYPE}) ===")
+    print(f"=== Starting Supervised Pretraining on {DEVICE} ===")
     prepare_dataset(DATASET_DIR)
     fens, targets = load_training_data(DATASET_DIR, MAX_CP_SAMPLES)
 
-    full_dataset = ChessValueDataset(fens, targets, dtype=DTYPE)
+    full_dataset = ChessValueDataset(fens, targets)
     val_size = int(len(full_dataset) * VAL_SPLIT)
     train_size = len(full_dataset) - val_size
 
@@ -195,7 +193,7 @@ def train():
     avg_val_loss = 0.0
     print(f"Dataset split: {train_size:,} train samples | {val_size:,} validation samples")
 
-    model = ValueViT().to(DEVICE).to(DTYPE)
+    model = ValueViT().to(DEVICE)
     model.set_noise(False)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     loss_fn = nn.MSELoss()

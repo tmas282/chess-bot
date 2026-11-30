@@ -30,8 +30,8 @@ DEVICE = get_device()
 
 
 def train():
-    print(f"Initializing ValueViT model on {DEVICE} (bfloat16)...")
-    value_vit = ValueViT().to(DEVICE).to(torch.bfloat16)
+    print(f"Initializing ValueViT model on {DEVICE}...")
+    value_vit = ValueViT().to(DEVICE)
 
     supervised_checkpoint = os.path.join("checkpoints", "checkpoint_supervised_final.pt")
     if os.path.isfile(supervised_checkpoint):
@@ -40,7 +40,7 @@ def train():
         value_vit.reset_sigma(std_init=PRETRAINED_NOISE_STD)
         value_vit.reset_noise()
 
-    agent = ValueIterationAgent(model=value_vit, device=DEVICE, dtype=torch.bfloat16, gamma=GAMMA)
+    agent = ValueIterationAgent(model=value_vit, device=DEVICE, gamma=GAMMA)
 
     optimizer = torch.optim.AdamW(
         value_vit.parameters(),
@@ -52,7 +52,7 @@ def train():
     replay_buffer = collections.deque(maxlen=REPLAY_BUFFER_CAPACITY)
 
     envs = [
-        ChessEnvironment(device="cpu", dtype=torch.bfloat16, gamma=GAMMA)
+        ChessEnvironment(device="cpu", gamma=GAMMA)
         for _ in range(NUM_PARALLEL_GAMES)
     ]
     trajectories: list[list[tuple[torch.Tensor, float]]] = [[] for _ in range(NUM_PARALLEL_GAMES)]
@@ -116,9 +116,9 @@ def train():
                 continue
 
             samples = random.sample(replay_buffer, BATCH_SIZE)
-            states_batch = torch.stack([s[0] for s in samples]).to(DEVICE).to(torch.bfloat16)
+            states_batch = torch.stack([s[0] for s in samples]).to(DEVICE)
             targets_batch = (
-                torch.tensor([s[1] for s in samples], device=DEVICE, dtype=torch.bfloat16)
+                torch.tensor([s[1] for s in samples], device=DEVICE, dtype=torch.float32)
                 .unsqueeze(1)
             )
 

@@ -23,16 +23,14 @@ class ValueIterationAgent:
         self,
         model: nn.Module | None = None,
         device: torch.device | str | None = None,
-        dtype: torch.dtype = torch.bfloat16,
         gamma: float = ChessEnvironment.DEFAULT_GAMMA,
     ):
         self.device = get_device() if device is None else torch.device(device)
-        self.dtype = dtype
         self.gamma = gamma
         if model is None:
-            self.model = ValueViT().to(self.device).to(self.dtype)
+            self.model = ValueViT().to(self.device)
         else:
-            self.model = model.to(self.device).to(self.dtype)
+            self.model = model.to(self.device)
         self.model.eval()
 
     def reset_noise(self):
