@@ -29,11 +29,11 @@ class ValueViT(nn.Module):
         self.cls_token = nn.Parameter(torch.randn(1, 1, embed_dim))
         self.mlp_value_func = NoisyLinear(embed_dim, 1)
 
-    def reset_noise(self):
-        """Resets exploration noise across all NoisyLinear layers."""
+    def reset_noise(self, num_envs: int | None = None):
+        """Resets shared or per-environment exploration noise across all NoisyLinear layers."""
         for module in self.modules():
             if isinstance(module, NoisyLinear):
-                module.reset_noise()
+                module.reset_noise(num_envs=num_envs)
 
     def set_noise(self, enabled: bool):
         """Enables or disables NoisyLinear exploration noise during training."""
@@ -52,7 +52,7 @@ class ValueViT(nn.Module):
         dtype=torch.bfloat16,
         enabled=torch.cuda.is_available() and torch.cuda.is_bf16_supported(),
     )
-    def forward(self, x):
+    def forward(self, x, env_ids: torch.Tensor | None = None):
         if not x.is_floating_point():
             x = x.float()
         B = x.size(0)
@@ -63,4 +63,4 @@ class ValueViT(nn.Module):
         for block in self.transformer_blocks:
             x = block(x)
         x_0 = x[:, 0]  # CLS token
-        return self.mlp_value_func(x_0).float()
+        return self.mlp_value_func(x_0, env_ids=env_ids).float()

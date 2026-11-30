@@ -33,9 +33,9 @@ class ValueIterationAgent:
             self.model = model.to(self.device)
         self.model.eval()
 
-    def reset_noise(self):
+    def reset_noise(self, num_envs: int | None = None):
         if hasattr(self.model, "reset_noise") and isinstance(self.model, ValueViT):
-            self.model.reset_noise()
+            self.model.reset_noise(num_envs=num_envs)
 
     @torch.inference_mode()
     def evaluate_state(self, env: ChessEnvironment) -> float:
@@ -66,6 +66,7 @@ class ValueIterationAgent:
     def evaluate_successors_batch(
         self,
         envs: list[ChessEnvironment],
+        use_batch_noise: bool = False,
     ) -> list[tuple[list[chess.Move], torch.Tensor]]:
         """
         Batches successor evaluations across multiple environments (e.g., parallel self-play games).
@@ -106,7 +107,15 @@ class ValueIterationAgent:
 
         if non_term_tensors:
             batch = torch.stack(non_term_tensors).to(self.device)
-            model_vals = self.model(batch).squeeze(-1).to(torch.float32)
+            if use_batch_noise and isinstance(self.model, ValueViT):
+                env_ids = torch.tensor(
+                    [env_idx for env_idx, _ in mapping],
+                    device=self.device,
+                    dtype=torch.long,
+                )
+                model_vals = self.model(batch, env_ids=env_ids).squeeze(-1).to(torch.float32)
+            else:
+                model_vals = self.model(batch).squeeze(-1).to(torch.float32)
             for (env_idx, m_idx), val in zip(mapping, model_vals):
                 all_board_values[env_idx][m_idx] += self.gamma * val
 
@@ -134,8 +143,8 @@ class ValueIterationAgent:
           - Black minimizes r(s, a, s') + gamma * V(s')
         Exploration is handled entirely via parameter noise in NoisyLinear.
         """
-        self.reset_noise()
-        successors_batch = self.evaluate_successors_batch(envs)
+        self.reset_noise(len(envs))
+        successors_batch = self.evaluate_successors_batch(envs, use_batch_noise=True)
         selected_moves: list[chess.Move] = []
 
         for env, (moves, values) in zip(envs, successors_batch):

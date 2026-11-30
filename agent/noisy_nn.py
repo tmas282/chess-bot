@@ -23,7 +23,9 @@ class NoisyLinear(nn.Module):
         self.bias_mu = nn.Parameter(torch.empty(out_features))
         self.bias_sigma = nn.Parameter(torch.empty(out_features))
         self.register_buffer("bias_epsilon", torch.empty(out_features))
-        # factorized gaussian noise
+        self._env_weight_eps: torch.Tensor | None = None
+        self._env_bias_eps: torch.Tensor | None = None
+
         self.reset_parameters()
         self.reset_noise()
 
@@ -39,15 +41,31 @@ class NoisyLinear(nn.Module):
         self.bias_mu.data.uniform_(-mu_range, mu_range)
         self.reset_sigma()
 
-    def reset_noise(self):
-        self.weight_epsilon.normal_()
-        self.bias_epsilon.normal_()
+    def reset_noise(self, num_envs: int | None = None):
+        """Resamples shared noise or per-environment noise realizations."""
+        if num_envs is None:
+            self.weight_epsilon.normal_()
+            self.bias_epsilon.normal_()
+            self._env_weight_eps = None
+            self._env_bias_eps = None
+            return
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if self.training and self.use_noise:
+        kw = {"device": self.weight_mu.device, "dtype": self.weight_mu.dtype}
+        self._env_weight_eps = torch.randn((num_envs, self.out_features, self.in_features), **kw)
+        self._env_bias_eps = torch.randn((num_envs, self.out_features), **kw)
+
+    def forward(self, x: torch.Tensor, env_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if not (self.training and self.use_noise):
+            return F.linear(x, self.weight_mu, self.bias_mu)
+
+        if env_ids is None:
             weight = self.weight_mu + self.weight_sigma * self.weight_epsilon
             bias = self.bias_mu + self.bias_sigma * self.bias_epsilon
-        else:
-            weight = self.weight_mu
-            bias = self.bias_mu
-        return F.linear(input, weight, bias)
+            return F.linear(x, weight, bias)
+
+        if self._env_weight_eps is None or self._env_bias_eps is None:
+            raise RuntimeError("Call reset_noise(num_envs) before passing env_ids.")
+
+        weight = (self.weight_mu + self.weight_sigma * self._env_weight_eps)[env_ids].to(x.dtype)
+        bias = (self.bias_mu + self.bias_sigma * self._env_bias_eps)[env_ids].to(x.dtype)
+        return torch.einsum("bi,boi->bo", x, weight) + bias
