@@ -13,10 +13,10 @@ class ValueIterationAgent:
     Leverages the environment's known deterministic transition model to evaluate
     successor states directly via a learned ValueViT network with NoisyLinear exploration.
 
-    Value semantics (White-Centric):
-      +1.0: Guaranteed / Expected White victory
-       0.0: Draw / Equal position
-      -1.0: Guaranteed / Expected Black victory
+    Value semantics (White-Centric expected future return):
+      +100.0: Guaranteed / Expected White victory (+ shaped capture/center rewards)
+         0.0: Draw / Equal position
+      -100.0: Guaranteed / Expected Black victory (+ shaped capture/center rewards)
     """
 
     def __init__(
@@ -24,9 +24,11 @@ class ValueIterationAgent:
         model: nn.Module | None = None,
         device: torch.device | str | None = None,
         dtype: torch.dtype = torch.bfloat16,
+        gamma: float = ChessEnvironment.DEFAULT_GAMMA,
     ):
         self.device = get_device() if device is None else torch.device(device)
         self.dtype = dtype
+        self.gamma = gamma
         if model is None:
             self.model = ValueViT().to(self.device).to(self.dtype)
         else:
@@ -40,11 +42,12 @@ class ValueIterationAgent:
     @torch.inference_mode()
     def evaluate_state(self, env: ChessEnvironment) -> float:
         """
-        Evaluates the current state of the environment, returning its White-centric value in [-1.0, 1.0].
+        Evaluates the current state of the environment, returning its White-centric expected future return.
+        Terminal states have 0.0 future return (terminal reward is received upon transitioning into them).
         """
-        is_term, term_val = env.get_outcome(claim_draw=True)
+        is_term, _ = env.get_outcome(claim_draw=True)
         if is_term:
-            return term_val
+            return 0.0
 
         tensor = env.get_state_tensor().to(self.device).unsqueeze(0)
         value = self.model(tensor).item()
@@ -89,12 +92,16 @@ class ValueIterationAgent:
             all_board_values.append(vals)
 
             board = env.board
+            phi_before = ChessEnvironment.center_potential(board)
             for m_idx, move in enumerate(moves):
+                cap_r = ChessEnvironment.capture_reward(board, move)
                 board.push(move)
-                is_term, term_val = env.get_outcome()
-                if is_term:
-                    vals[m_idx] = term_val
-                else:
+                is_term, term_r = env.get_outcome(claim_draw=True)
+                phi_after = 0.0 if is_term else ChessEnvironment.center_potential(board)
+                vals[m_idx] = ChessEnvironment.compute_step_reward(
+                    term_r, cap_r, phi_before, phi_after, self.gamma
+                )
+                if not is_term:
                     mapping.append((env_idx, m_idx))
                     non_term_tensors.append(
                         env.get_state_tensor().to(self.device)
@@ -105,7 +112,7 @@ class ValueIterationAgent:
             batch = torch.stack(non_term_tensors)
             model_vals = self.model(batch).squeeze(-1).to(torch.float32)
             for (env_idx, m_idx), val in zip(mapping, model_vals):
-                all_board_values[env_idx][m_idx] = val
+                all_board_values[env_idx][m_idx] += self.gamma * val
 
         for moves, vals in zip(all_board_moves, all_board_values):
             results.append((moves, vals))
@@ -126,9 +133,9 @@ class ValueIterationAgent:
         envs: list[ChessEnvironment],
     ) -> list[chess.Move]:
         """
-        Selects legal moves for a batch of environments concurrently:
-          - White maximizes White-centric successor value V(s')
-          - Black minimizes White-centric successor value V(s')
+        Selects legal moves for a batch of environments concurrently using 1-ply Bellman backup:
+          - White maximizes r(s, a, s') + gamma * V(s')
+          - Black minimizes r(s, a, s') + gamma * V(s')
         Exploration is handled entirely via parameter noise in NoisyLinear.
         """
         self.reset_noise()

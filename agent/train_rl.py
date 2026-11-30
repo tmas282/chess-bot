@@ -3,7 +3,6 @@ import os
 import random
 import time
 
-import chess
 import torch
 from torch import nn
 
@@ -38,7 +37,7 @@ def train():
         print(f"Loading pretrained supervised weights from: {supervised_checkpoint}")
         load_checkpoint(supervised_checkpoint, value_net=value_vit, device=DEVICE)
 
-    agent = ValueIterationAgent(model=value_vit, device=DEVICE, dtype=torch.bfloat16)
+    agent = ValueIterationAgent(model=value_vit, device=DEVICE, dtype=torch.bfloat16, gamma=GAMMA)
 
     optimizer = torch.optim.AdamW(
         value_vit.parameters(),
@@ -49,8 +48,11 @@ def train():
 
     replay_buffer = collections.deque(maxlen=REPLAY_BUFFER_CAPACITY)
 
-    envs = [ChessEnvironment(device="cpu", dtype=torch.bfloat16) for _ in range(NUM_PARALLEL_GAMES)]
-    trajectories: list[list[tuple[torch.Tensor, chess.Color]]] = [[] for _ in range(NUM_PARALLEL_GAMES)]
+    envs = [
+        ChessEnvironment(device="cpu", dtype=torch.bfloat16, gamma=GAMMA)
+        for _ in range(NUM_PARALLEL_GAMES)
+    ]
+    trajectories: list[list[tuple[torch.Tensor, float]]] = [[] for _ in range(NUM_PARALLEL_GAMES)]
 
     all_rewards = []
     value_losses = []
@@ -70,38 +72,36 @@ def train():
             # 1. Self-Play Rollout Phase
             value_vit.train()  # Keep train mode enabled so NoisyLinear samples parameter noise
             for _ in range(ROLLOUT_STEPS_PER_UPDATE):
-                # Record pre-transition state tensors
-                for i, env in enumerate(envs):
-                    trajectories[i].append((env.get_state_tensor(), env.board.turn))
+                # Capture pre-transition state tensors before stepping
+                pre_states = [env.get_state_tensor() for env in envs]
 
-                # Batch action selection via ValueIterationAgent
+                # Batch action selection via ValueIterationAgent (1-ply Bellman lookahead)
                 actions = agent.select_actions_batch(envs)
 
                 # Step environments
                 for i, env in enumerate(envs):
                     _, reward, terminated, truncated = env.step(actions[i])
+                    trajectories[i].append((pre_states[i], reward))
                     collected_steps += 1
 
                     if terminated or truncated:
-                        if terminated:
-                            outcome_z = reward
-                        else:
-                            outcome_z = agent.evaluate_state(env)
+                        running_return = 0.0 if terminated else agent.evaluate_state(env)
 
-                        # Backward Bellman target assignment: y_t = z * gamma^(T - t)
-                        traj = trajectories[i]
-                        running_target = outcome_z
-                        for t in reversed(range(len(traj))):
-                            st_tensor, _ = traj[t]
-                            replay_buffer.append((st_tensor, running_target))
-                            running_target *= GAMMA
+                        # Backward Monte Carlo return assignment: G_t = r_t + gamma * G_{t+1}
+                        for st_tensor, step_r in reversed(trajectories[i]):
+                            running_return = step_r + GAMMA * running_return
+                            replay_buffer.append((st_tensor, running_return))
 
-                        all_rewards.append(outcome_z)
+                        all_rewards.append(running_return)
                         total_games += 1
-                        if outcome_z > 0.5:
-                            white_wins += 1
-                        elif outcome_z < -0.5:
-                            black_wins += 1
+                        if terminated:
+                            _, term_val = env.get_outcome(claim_draw=True)
+                            if term_val > 0:
+                                white_wins += 1
+                            elif term_val < 0:
+                                black_wins += 1
+                            else:
+                                draws += 1
                         else:
                             draws += 1
 

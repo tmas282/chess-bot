@@ -16,10 +16,10 @@ class ValueViT(nn.Module):
         - Plane 14:     White Kingside castling rights (1.0 or 0.0)
         - Plane 15:     Black Queenside castling rights (1.0 or 0.0)
         - Plane 16:     Black Kingside castling rights (1.0 or 0.0)
-    - Output: Tensor of shape (B, 1) in range [-1.0, 1.0] (White-centric value)
+    - Output: Tensor of shape (B, 1) representing unbounded White-centric expected return
     """
-    def __init__(self, img_size=8, in_channels=17, patch_size=1, embed_dim=256,
-        num_heads=8, depth=4, mlp_dim=512):
+    def __init__(self, img_size=8, in_channels=17, patch_size=1, embed_dim=128,
+        num_heads=4, depth=3, mlp_dim=256):
         super().__init__()
         self.patch_embedding = PatchEmbedding(patch_size, in_channels, embed_dim)
         self.pos_encoding = PositionalEncoding(embed_dim, (img_size // patch_size) ** 2)
@@ -28,7 +28,6 @@ class ValueViT(nn.Module):
         ])
         self.cls_token = nn.Parameter(torch.randn(1, 1, embed_dim))
         self.mlp_value_func = NoisyLinear(embed_dim, 1)
-        self.tanh = nn.Tanh()
 
     def reset_noise(self):
         """Resets exploration noise across all NoisyLinear layers."""
@@ -45,5 +44,4 @@ class ValueViT(nn.Module):
         for block in self.transformer_blocks:
             x = block(x)
         x_0 = x[:, 0]  # CLS token
-        v = self.mlp_value_func(x_0)
-        return self.tanh(v)
+        return self.mlp_value_func(x_0)

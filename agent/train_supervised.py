@@ -1,4 +1,5 @@
 import glob
+import math
 import os
 import time
 
@@ -23,6 +24,9 @@ EPOCHS = 5
 VAL_SPLIT = 0.1
 DATASET_DIR = "dataset"
 CHECKPOINT_DIR = "checkpoints"
+WIN_REWARD = ChessEnvironment.WIN_REWARD
+LICHESS_CP_SCALE = 543.0  # Lichess empirical curve (https://lichess.org/page/accuracy)
+MAX_CP_SAMPLES = 3_000_000
 DTYPE = torch.bfloat16
 DEVICE = get_device()
 
@@ -49,42 +53,95 @@ def prepare_dataset(dataset_dir: str = DATASET_DIR) -> str:
     return path
 
 
-def load_mate_in_one_data(dataset_dir: str = DATASET_DIR) -> tuple[list[str], list[float]]:
+def load_training_data(
+    dataset_dir: str = DATASET_DIR,
+    max_cp_samples: int = MAX_CP_SAMPLES,
+) -> tuple[list[str], list[float]]:
     """
-    Scans parquet files using Polars and filters for mate-in-1 positions.
-    In this dataset, evaluations are already White-centric:
-      +1: White has forced mate (+1.0)
-      -1: Black has forced mate (-1.0)
+    Scans parquet files shard-by-shard using Polars and loads:
+      1. Mate-in-1 positions scaled to +/- WIN_REWARD (+/- 100.0).
+      2. Uniformly subsampled non-mate centipawn positions scaled onto [-100, 100]
+         via WIN_REWARD * tanh(cp / LICHESS_CP_SCALE).
     """
     parquet_pattern = os.path.join(dataset_dir, "*.parquet")
-    print(f"Reading and filtering dataset from '{parquet_pattern}' with Polars...")
+    parquet_files = sorted(glob.glob(parquet_pattern))
+    if not parquet_files:
+        raise FileNotFoundError(f"No parquet files found matching '{parquet_pattern}'")
 
-    df = (
-        pl.scan_parquet(parquet_pattern)
-        .filter(pl.col("mate").is_in([1, -1]))
-        .select([
-            pl.col("fen"),
-            pl.col("mate").cast(pl.Float32).alias("target"),
-        ])
-        .collect()
+    print(f"Reading and filtering {len(parquet_files)} shard(s) from '{parquet_pattern}' with Polars...")
+
+    total_cp_rows = (
+        sum(
+            pl.scan_parquet(path)
+            .filter(pl.col("mate").is_null() & pl.col("cp").is_not_null())
+            .select(pl.len())
+            .collect()
+            .item()
+            for path in parquet_files
+        )
+        if max_cp_samples > 0
+        else 0
     )
+    stride = max(1, math.ceil(total_cp_rows / max_cp_samples)) if (max_cp_samples > 0 and total_cp_rows > 0) else None
+
+    mate_parts: list[pl.DataFrame] = []
+    cp_parts: list[pl.DataFrame] = []
+
+    for path in parquet_files:
+        mate_part = (
+            pl.scan_parquet(path)
+            .filter(pl.col("mate").is_in([1, -1]))
+            .select([
+                pl.col("fen"),
+                (pl.col("mate").cast(pl.Float32) * WIN_REWARD).cast(pl.Float32).alias("target"),
+            ])
+            .collect()
+        )
+        mate_parts.append(mate_part)
+
+        if stride is not None:
+            cp_part = (
+                pl.scan_parquet(path)
+                .filter(pl.col("mate").is_null() & pl.col("cp").is_not_null())
+                .select(["fen", "cp"])
+                .gather_every(stride)
+                .select([
+                    pl.col("fen"),
+                    (WIN_REWARD * (pl.col("cp").cast(pl.Float32) / LICHESS_CP_SCALE).tanh())
+                    .cast(pl.Float32)
+                    .alias("target"),
+                ])
+                .collect()
+            )
+            cp_parts.append(cp_part)
+
+    mate_df = pl.concat(mate_parts)
+    white_wins = (mate_df["target"] == WIN_REWARD).sum()
+    black_wins = (mate_df["target"] == -WIN_REWARD).sum()
+
+    if cp_parts:
+        cp_df = pl.concat(cp_parts)
+        df = pl.concat([mate_df, cp_df])
+        cp_count = len(cp_df)
+    else:
+        df = mate_df
+        cp_count = 0
 
     total_positions = len(df)
-    white_wins = (df["target"] == 1.0).sum()
-    black_wins = (df["target"] == -1.0).sum()
-
-    print(f"Extracted {total_positions:,} mate-in-1 positions:")
-    print(f"  White wins (+1.0): {white_wins:,}")
-    print(f"  Black wins (-1.0): {black_wins:,}")
+    print(f"Extracted {total_positions:,} training positions:")
+    print(f"  Mate-in-1 White wins (+{WIN_REWARD:.0f}): {white_wins:,}")
+    print(f"  Mate-in-1 Black wins (-{WIN_REWARD:.0f}): {black_wins:,}")
+    print(f"  Sampled non-mate cp positions: {cp_count:,} (from {total_cp_rows:,})")
 
     fens = df["fen"].to_list()
     targets = df["target"].to_list()
     return fens, targets
 
 
-class ChessMateDataset(Dataset):
+class ChessValueDataset(Dataset):
     """
-    Dataset converting FEN strings into early-fusion (17, 8, 8) board state tensors.
+    Dataset converting FEN strings into early-fusion (17, 8, 8) board state tensors
+    with White-centric expected value targets.
     """
 
     def __init__(self, fens: list[str], targets: list[float], dtype: torch.dtype = DTYPE):
@@ -108,9 +165,9 @@ class ChessMateDataset(Dataset):
 def train():
     print(f"=== Starting Supervised Pretraining on {DEVICE} ({DTYPE}) ===")
     prepare_dataset(DATASET_DIR)
-    fens, targets = load_mate_in_one_data(DATASET_DIR)
+    fens, targets = load_training_data(DATASET_DIR, MAX_CP_SAMPLES)
 
-    full_dataset = ChessMateDataset(fens, targets, dtype=DTYPE)
+    full_dataset = ChessValueDataset(fens, targets, dtype=DTYPE)
     val_size = int(len(full_dataset) * VAL_SPLIT)
     train_size = len(full_dataset) - val_size
 
