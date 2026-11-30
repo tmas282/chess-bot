@@ -94,20 +94,18 @@ class ValueIterationAgent:
             for m_idx, move in enumerate(moves):
                 cap_r = ChessEnvironment.capture_reward(board, move)
                 board.push(move)
-                is_term, term_r = env.get_outcome(claim_draw=True)
+                is_term, term_r = env.get_outcome(claim_draw=False)
                 phi_after = 0.0 if is_term else ChessEnvironment.center_potential(board)
                 vals[m_idx] = ChessEnvironment.compute_step_reward(
                     term_r, cap_r, phi_before, phi_after, self.gamma
                 )
                 if not is_term:
                     mapping.append((env_idx, m_idx))
-                    non_term_tensors.append(
-                        env.get_state_tensor().to(self.device)
-                    )
+                    non_term_tensors.append(env.get_state_tensor())
                 board.pop()
 
         if non_term_tensors:
-            batch = torch.stack(non_term_tensors)
+            batch = torch.stack(non_term_tensors).to(self.device)
             model_vals = self.model(batch).squeeze(-1).to(torch.float32)
             for (env_idx, m_idx), val in zip(mapping, model_vals):
                 all_board_values[env_idx][m_idx] += self.gamma * val
