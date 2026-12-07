@@ -17,10 +17,10 @@ from utils import get_device, save_checkpoint
 # =============================================================================
 # Hyperparameters
 # =============================================================================
-BATCH_SIZE = 2048
+BATCH_SIZE = 256
 LEARNING_RATE = 3e-4
 WEIGHT_DECAY = 0.01
-EPOCHS = 5
+EPOCHS = 10
 VAL_SPLIT = 0.1
 DATASET_DIR = "dataset"
 CHECKPOINT_DIR = "checkpoints"

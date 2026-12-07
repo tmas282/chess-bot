@@ -1,4 +1,5 @@
 import collections
+import copy
 import os
 import random
 import time
@@ -13,20 +14,30 @@ from utils import get_device, load_checkpoint, plot_training_metrics, save_check
 
 # Hyperparameters
 # Total transitions collected = TOTAL_UPDATES * ROLLOUT_STEPS_PER_UPDATE * NUM_PARALLEL_GAMES
-# Approximate games played = (Total transitions) / ~60 moves per game
 LEARNING_RATE = 1.5e-4
 WEIGHT_DECAY = 0.001
 GAMMA = 0.99
+TARGET_TAU = 0.005
+UPDATES_PER_ROLLOUT = 4
+HUBER_DELTA = 10.0
+EVAL_CHUNK_SIZE = 4096
 NUM_PARALLEL_GAMES = 256
 REPLAY_BUFFER_CAPACITY = 200_000
 MIN_REPLAY_SIZE = 2048
-BATCH_SIZE = 2048
+BATCH_SIZE = 256
 ROLLOUT_STEPS_PER_UPDATE = 10
 TOTAL_UPDATES = 2_000
 CHECKPOINT_INTERVAL = 250
 LOG_INTERVAL = 10
 PRETRAINED_NOISE_STD = 0.2
 DEVICE = get_device()
+
+
+def soft_update_target(target_net: nn.Module, online_net: nn.Module, tau: float) -> None:
+    """Polyak-averages online network weights into the frozen target network."""
+    with torch.no_grad():
+        for target_param, online_param in zip(target_net.parameters(), online_net.parameters()):
+            target_param.lerp_(online_param, tau)
 
 
 def train():
@@ -40,22 +51,32 @@ def train():
         value_vit.reset_sigma(std_init=PRETRAINED_NOISE_STD)
         value_vit.reset_noise()
 
-    agent = ValueIterationAgent(model=value_vit, device=DEVICE, gamma=GAMMA)
+    # Keep target network permanently in deterministic eval mode without exploration noise
+    target_vit = copy.deepcopy(value_vit).to(DEVICE)
+    target_vit.eval()
+    target_vit.set_noise(False)
+    for param in target_vit.parameters():
+        param.requires_grad_(False)
+
+    agent = ValueIterationAgent(
+        model=value_vit,
+        device=DEVICE,
+        gamma=GAMMA,
+        eval_chunk_size=EVAL_CHUNK_SIZE,
+    )
 
     optimizer = torch.optim.AdamW(
         value_vit.parameters(),
         lr=LEARNING_RATE,
         weight_decay=WEIGHT_DECAY,
     )
-    loss_fn = nn.MSELoss()
+    loss_fn = nn.HuberLoss(delta=HUBER_DELTA)
 
-    replay_buffer = collections.deque(maxlen=REPLAY_BUFFER_CAPACITY)
+    replay_buffer: collections.deque[tuple[torch.Tensor, str]] = collections.deque(
+        maxlen=REPLAY_BUFFER_CAPACITY
+    )
 
-    envs = [
-        ChessEnvironment(device="cpu", gamma=GAMMA)
-        for _ in range(NUM_PARALLEL_GAMES)
-    ]
-    trajectories: list[list[tuple[torch.Tensor, float]]] = [[] for _ in range(NUM_PARALLEL_GAMES)]
+    envs = [ChessEnvironment(device="cpu") for _ in range(NUM_PARALLEL_GAMES)]
 
     all_rewards = []
     value_losses = []
@@ -66,7 +87,11 @@ def train():
     update = 0
     loss_val = None
 
-    print(f"Starting {NUM_PARALLEL_GAMES} parallel self-play environments for Value Iteration RL...")
+    print(
+        f"Starting {NUM_PARALLEL_GAMES} parallel self-play environments for 1-step Double Value Iteration "
+        f"(HuberLoss delta={HUBER_DELTA}, {UPDATES_PER_ROLLOUT} updates/rollout, "
+        f"batch={BATCH_SIZE}, tau={TARGET_TAU})..."
+    )
     batch_start_time = time.perf_counter()
     collected_steps = 0
 
@@ -75,64 +100,52 @@ def train():
             # 1. Self-Play Rollout Phase
             value_vit.train()  # Keep train mode enabled so NoisyLinear samples parameter noise
             for _ in range(ROLLOUT_STEPS_PER_UPDATE):
-                # Capture pre-transition state tensors before stepping
                 pre_states = [env.get_state_tensor() for env in envs]
-
-                # Batch action selection via ValueIterationAgent (1-ply Bellman lookahead)
+                pre_fens = [env.board.fen() for env in envs]
                 actions = agent.select_actions_batch(envs)
 
-                # Step environments
                 for i, env in enumerate(envs):
+                    replay_buffer.append((pre_states[i], pre_fens[i]))
                     _, reward, terminated, truncated = env.step(actions[i])
-                    trajectories[i].append((pre_states[i], reward))
                     collected_steps += 1
 
                     if terminated or truncated:
-                        running_return = 0.0 if terminated else agent.evaluate_state(env)
-
-                        # Backward Monte Carlo return assignment: G_t = r_t + gamma * G_{t+1}
-                        for st_tensor, step_r in reversed(trajectories[i]):
-                            running_return = step_r + GAMMA * running_return
-                            replay_buffer.append((st_tensor, running_return))
-
-                        all_rewards.append(running_return)
                         total_games += 1
-                        if terminated:
-                            _, term_val = env.get_outcome(claim_draw=True)
-                            if term_val > 0:
-                                white_wins += 1
-                            elif term_val < 0:
-                                black_wins += 1
-                            else:
-                                draws += 1
+                        all_rewards.append(reward)
+                        if reward > 0:
+                            white_wins += 1
+                        elif reward < 0:
+                            black_wins += 1
                         else:
                             draws += 1
-
                         env.reset()
-                        trajectories[i] = []
 
-            # Value Iteration
+            # 2. Double Value Iteration TD Updates
             if len(replay_buffer) < MIN_REPLAY_SIZE:
                 continue
 
-            samples = random.sample(replay_buffer, BATCH_SIZE)
-            states_batch = torch.stack([s[0] for s in samples]).to(DEVICE)
-            targets_batch = (
-                torch.tensor([s[1] for s in samples], device=DEVICE, dtype=torch.float32)
-                .unsqueeze(1)
-            )
+            rollout_loss_sum = 0.0
+            for _ in range(UPDATES_PER_ROLLOUT):
+                samples = random.sample(replay_buffer, BATCH_SIZE)
+                states_batch = torch.stack([s[0] for s in samples]).to(DEVICE)
+                fens_batch = [s[1] for s in samples]
 
-            value_vit.train()
-            value_vit.reset_noise()
-            preds = value_vit(states_batch)
-            loss = loss_fn(preds, targets_batch)
+                targets_batch = agent.compute_double_targets(fens_batch, target_vit)
 
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(value_vit.parameters(), max_norm=1.0)
-            optimizer.step()
+                value_vit.train()
+                value_vit.reset_noise()
+                preds = value_vit(states_batch)
+                loss = loss_fn(preds, targets_batch)
 
-            loss_val = float(loss.item())
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(value_vit.parameters(), max_norm=1.0)
+                optimizer.step()
+
+                soft_update_target(target_vit, value_vit, TARGET_TAU)
+                rollout_loss_sum += float(loss.item())
+
+            loss_val = rollout_loss_sum / UPDATES_PER_ROLLOUT
             value_losses.append(loss_val)
 
             # Logging
@@ -143,7 +156,7 @@ def train():
                 collected_steps = 0
 
                 print(
-                    f"Update {update:6d} | Loss: {loss_val:.4f} | Games: {total_games:4d} "
+                    f"Update {update:6d} | TD Loss: {loss_val:.4f} | Games: {total_games:4d} "
                     f"(W:{white_wins} B:{black_wins} D:{draws}) | Steps/s: {sps:5.1f} | Buffer: {len(replay_buffer):5d}"
                 )
 

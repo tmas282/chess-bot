@@ -14,19 +14,24 @@ class ValueIterationAgent:
     successor states directly via a learned ValueViT network with NoisyLinear exploration.
 
     Value semantics (White-Centric expected future return):
-      +100.0: Guaranteed / Expected White victory (+ shaped capture/center rewards)
+      +100.0: Guaranteed / Expected White victory
          0.0: Draw / Equal position
-      -100.0: Guaranteed / Expected Black victory (+ shaped capture/center rewards)
+      -100.0: Guaranteed / Expected Black victory
     """
+
+    DEFAULT_GAMMA: float = 0.99
+    DEFAULT_EVAL_CHUNK_SIZE: int = 4096
 
     def __init__(
         self,
         model: nn.Module | None = None,
         device: torch.device | str | None = None,
-        gamma: float = ChessEnvironment.DEFAULT_GAMMA,
+        gamma: float = DEFAULT_GAMMA,
+        eval_chunk_size: int = DEFAULT_EVAL_CHUNK_SIZE,
     ):
         self.device = get_device() if device is None else torch.device(device)
         self.gamma = gamma
+        self.eval_chunk_size = eval_chunk_size
         if model is None:
             self.model = ValueViT().to(self.device)
         else:
@@ -36,6 +41,67 @@ class ValueIterationAgent:
     def reset_noise(self, num_envs: int | None = None):
         if hasattr(self.model, "reset_noise") and isinstance(self.model, ValueViT):
             self.model.reset_noise(num_envs=num_envs)
+
+    @staticmethod
+    def _expand_boards(
+        boards: list[chess.Board],
+        claim_draw: bool = False,
+    ) -> tuple[
+        list[list[chess.Move]],
+        list[list[float]],
+        list[list[int | None]],
+        list[torch.Tensor],
+        list[int],
+    ]:
+        """Expands all 1-ply legal moves across `boards` and collects non-terminal tensors."""
+        all_moves: list[list[chess.Move]] = []
+        term_rewards: list[list[float]] = []
+        tensor_slots: list[list[int | None]] = []
+        non_term_tensors: list[torch.Tensor] = []
+        non_term_env_ids: list[int] = []
+
+        for env_idx, board in enumerate(boards):
+            moves = list(board.legal_moves)
+            all_moves.append(moves)
+            rewards: list[float] = []
+            slots: list[int | None] = []
+
+            for move in moves:
+                board.push(move)
+                is_term, term_r = ChessEnvironment.board_outcome(board, claim_draw=claim_draw)
+                rewards.append(term_r)
+                if is_term:
+                    slots.append(None)
+                else:
+                    slots.append(len(non_term_tensors))
+                    non_term_tensors.append(ChessEnvironment.board_to_tensor(board, device="cpu"))
+                    non_term_env_ids.append(env_idx)
+                board.pop()
+
+            term_rewards.append(rewards)
+            tensor_slots.append(slots)
+
+        return all_moves, term_rewards, tensor_slots, non_term_tensors, non_term_env_ids
+
+    def _score_tensors(
+        self,
+        model: nn.Module,
+        tensors: list[torch.Tensor],
+        env_ids: list[int] | None = None,
+    ) -> list[float]:
+        """Evaluates board tensors in bounded chunks without tracking gradients."""
+        vals: list[float] = []
+        with torch.no_grad():
+            for start in range(0, len(tensors), self.eval_chunk_size):
+                end = start + self.eval_chunk_size
+                batch = torch.stack(tensors[start:end]).to(self.device)
+                if env_ids is not None and isinstance(model, ValueViT):
+                    id_tensor = torch.tensor(env_ids[start:end], device=self.device, dtype=torch.long)
+                    preds = model(batch, env_ids=id_tensor)
+                else:
+                    preds = model(batch)
+                vals.extend(preds.squeeze(-1).float().cpu().tolist())
+        return vals
 
     @torch.inference_mode()
     def evaluate_state(self, env: ChessEnvironment) -> float:
@@ -59,8 +125,43 @@ class ValueIterationAgent:
         """
         Computes all legal moves and their deterministic successor state values for an environment.
         """
-        batch_results = self.evaluate_successors_batch([env])
-        return batch_results[0]
+        return self.evaluate_successors_batch([env])[0]
+
+    def evaluate_boards_batch(
+        self,
+        boards: list[chess.Board],
+        use_batch_noise: bool = False,
+        claim_draw: bool = False,
+    ) -> list[tuple[list[chess.Move], torch.Tensor]]:
+        """
+        Batches 1-ply successor evaluations across `boards`, chunked by `self.eval_chunk_size`.
+        """
+        all_moves, term_rewards, tensor_slots, non_term_tensors, non_term_env_ids = (
+            self._expand_boards(boards, claim_draw=claim_draw)
+        )
+        model_vals = (
+            self._score_tensors(
+                self.model,
+                non_term_tensors,
+                env_ids=non_term_env_ids if use_batch_noise else None,
+            )
+            if non_term_tensors
+            else []
+        )
+
+        results: list[tuple[list[chess.Move], torch.Tensor]] = []
+        for moves, rewards, slots in zip(all_moves, term_rewards, tensor_slots):
+            if not moves:
+                results.append((moves, torch.empty(0, device=self.device, dtype=torch.float32)))
+                continue
+
+            scores = [
+                r if slot is None else (r + self.gamma * model_vals[slot])
+                for r, slot in zip(rewards, slots)
+            ]
+            results.append((moves, torch.tensor(scores, device=self.device, dtype=torch.float32)))
+
+        return results
 
     @torch.inference_mode()
     def evaluate_successors_batch(
@@ -70,59 +171,78 @@ class ValueIterationAgent:
     ) -> list[tuple[list[chess.Move], torch.Tensor]]:
         """
         Batches successor evaluations across multiple environments (e.g., parallel self-play games).
-        Queries each environment's legal moves and board, then aggregates all non-terminal
-        successor states into a single GPU forward pass.
         """
-        results: list[tuple[list[chess.Move], torch.Tensor]] = []
-        all_board_moves: list[list[chess.Move]] = []
-        all_board_values: list[torch.Tensor] = []
+        return self.evaluate_boards_batch(
+            [env.board for env in envs],
+            use_batch_noise=use_batch_noise,
+            claim_draw=False,
+        )
 
-        mapping: list[tuple[int, int]] = []  # (env_idx, move_idx)
-        non_term_tensors: list[torch.Tensor] = []
+    def compute_double_targets(
+        self,
+        fens: list[str],
+        target_model: nn.Module,
+    ) -> torch.Tensor:
+        """
+        Computes 1-step Double Value Iteration TD targets:
+          - Online `self.model` selects greedy 1-ply action a* (with noise temporarily disabled).
+          - Frozen `target_model` evaluates the selected successor s* = T(s, a*).
+        """
+        boards = [chess.Board(fen) for fen in fens]
+        all_moves, term_rewards, tensor_slots, non_term_tensors, _ = self._expand_boards(
+            boards, claim_draw=False
+        )
 
-        for env_idx, env in enumerate(envs):
-            moves = env.get_legal_moves()
-            all_board_moves.append(moves)
+        online_vals: list[float] = []
+        if non_term_tensors:
+            was_training = self.model.training
+            vit_model = self.model if isinstance(self.model, ValueViT) else None
+            was_noisy = vit_model.mlp_value_func.use_noise if vit_model is not None else False
+            try:
+                self.model.eval()
+                if vit_model is not None:
+                    vit_model.set_noise(False)
+                online_vals = self._score_tensors(self.model, non_term_tensors)
+            finally:
+                if vit_model is not None:
+                    vit_model.set_noise(was_noisy)
+                self.model.train(was_training)
+
+        targets = torch.zeros((len(fens), 1), device=self.device, dtype=torch.float32)
+        selected_tensors: list[torch.Tensor] = []
+        selected_board_indices: list[int] = []
+
+        for b_idx, (board, moves, rewards, slots) in enumerate(
+            zip(boards, all_moves, term_rewards, tensor_slots)
+        ):
             if not moves:
-                all_board_values.append(torch.empty(0, device=self.device, dtype=torch.float32))
+                _, term_r = ChessEnvironment.board_outcome(board, claim_draw=False)
+                targets[b_idx, 0] = term_r
                 continue
 
-            vals = torch.zeros(len(moves), device=self.device, dtype=torch.float32)
-            all_board_values.append(vals)
-
-            board = env.board
-            phi_before = ChessEnvironment.center_potential(board)
-            for m_idx, move in enumerate(moves):
-                cap_r = ChessEnvironment.capture_reward(board, move)
-                board.push(move)
-                is_term, term_r = env.get_outcome(claim_draw=False)
-                phi_after = 0.0 if is_term else ChessEnvironment.center_potential(board)
-                vals[m_idx] = ChessEnvironment.compute_step_reward(
-                    term_r, cap_r, phi_before, phi_after, self.gamma
-                )
-                if not is_term:
-                    mapping.append((env_idx, m_idx))
-                    non_term_tensors.append(env.get_state_tensor())
-                board.pop()
-
-        if non_term_tensors:
-            batch = torch.stack(non_term_tensors).to(self.device)
-            if use_batch_noise and isinstance(self.model, ValueViT):
-                env_ids = torch.tensor(
-                    [env_idx for env_idx, _ in mapping],
-                    device=self.device,
-                    dtype=torch.long,
-                )
-                model_vals = self.model(batch, env_ids=env_ids).squeeze(-1).to(torch.float32)
+            scores = [
+                r if slot is None else (r + self.gamma * online_vals[slot])
+                for r, slot in zip(rewards, slots)
+            ]
+            is_white = board.turn == chess.WHITE
+            best_m = (
+                max(range(len(scores)), key=scores.__getitem__)
+                if is_white
+                else min(range(len(scores)), key=scores.__getitem__)
+            )
+            best_slot = slots[best_m]
+            if best_slot is None:
+                targets[b_idx, 0] = rewards[best_m]
             else:
-                model_vals = self.model(batch).squeeze(-1).to(torch.float32)
-            for (env_idx, m_idx), val in zip(mapping, model_vals):
-                all_board_values[env_idx][m_idx] += self.gamma * val
+                selected_tensors.append(non_term_tensors[best_slot])
+                selected_board_indices.append(b_idx)
 
-        for moves, vals in zip(all_board_moves, all_board_values):
-            results.append((moves, vals))
+        if selected_tensors:
+            target_vals = self._score_tensors(target_model, selected_tensors)
+            for b_idx, t_val in zip(selected_board_indices, target_vals):
+                targets[b_idx, 0] = self.gamma * t_val
 
-        return results
+        return targets
 
     def select_action(
         self,
@@ -151,7 +271,7 @@ class ValueIterationAgent:
             if not moves:
                 raise ValueError("No legal moves available in the current environment state.")
 
-            is_white = (env.board.turn == chess.WHITE)
+            is_white = env.board.turn == chess.WHITE
             best_idx = int(torch.argmax(values).item()) if is_white else int(torch.argmin(values).item())
             selected_moves.append(moves[best_idx])
 
