@@ -1,12 +1,12 @@
-import collections
 import copy
 import os
-import random
 import time
 
+import chess
 import torch
 from torch import nn
 
+from agent.buffer import ReplayBuffer
 from agent.environment import ChessEnvironment
 from agent.value_agent import ValueIterationAgent
 from agent.value_vit import ValueViT
@@ -17,6 +17,7 @@ from utils import get_device, load_checkpoint, plot_training_metrics, save_check
 LEARNING_RATE = 1.5e-4
 WEIGHT_DECAY = 0.001
 GAMMA = 0.99
+N_STEP = 4
 TARGET_TAU = 0.005
 UPDATES_PER_ROLLOUT = 4
 HUBER_DELTA = 10.0
@@ -38,6 +39,60 @@ def soft_update_target(target_net: nn.Module, online_net: nn.Module, tau: float)
     with torch.no_grad():
         for target_param, online_param in zip(target_net.parameters(), online_net.parameters()):
             target_param.lerp_(online_param, tau)
+
+
+def compute_double_targets(
+    agent: ValueIterationAgent,
+    fens: list[str],
+    target_model: nn.Module,
+) -> torch.Tensor:
+    """
+    Computes 1-step Double Value Iteration TD targets:
+      - Online `agent.model` selects greedy 1-ply action a* (with noise temporarily disabled).
+      - Frozen `target_model` evaluates the selected successor s* = T(s, a*).
+    """
+    boards = [chess.Board(fen) for fen in fens]
+
+    was_training = agent.model.training
+    vit_model = agent.model if isinstance(agent.model, ValueViT) else None
+    was_noisy = vit_model.mlp_value_func.use_noise if vit_model is not None else False
+    try:
+        agent.model.eval()
+        if vit_model is not None:
+            vit_model.set_noise(False)
+        evals = agent.evaluate_boards_batch(boards, use_batch_noise=False, claim_draw=False)
+    finally:
+        if vit_model is not None:
+            vit_model.set_noise(was_noisy)
+        agent.model.train(was_training)
+
+    targets = torch.zeros((len(fens), 1), device=agent.device, dtype=torch.float32)
+    selected_tensors: list[torch.Tensor] = []
+    selected_board_indices: list[int] = []
+
+    for b_idx, (board, (moves, scores)) in enumerate(zip(boards, evals)):
+        if not moves:
+            _, term_r = ChessEnvironment.board_outcome(board, claim_draw=False)
+            targets[b_idx, 0] = term_r
+            continue
+
+        is_white = board.turn == chess.WHITE
+        best_m = int(torch.argmax(scores).item()) if is_white else int(torch.argmin(scores).item())
+        board.push(moves[best_m])
+        is_term, term_r = ChessEnvironment.board_outcome(board, claim_draw=False)
+        if is_term:
+            targets[b_idx, 0] = term_r
+        else:
+            selected_tensors.append(ChessEnvironment.board_to_tensor(board, device="cpu"))
+            selected_board_indices.append(b_idx)
+        board.pop()
+
+    if selected_tensors:
+        target_vals = agent.score_tensors(target_model, selected_tensors)
+        for b_idx, t_val in zip(selected_board_indices, target_vals):
+            targets[b_idx, 0] = agent.gamma * t_val
+
+    return targets
 
 
 def train():
@@ -72,9 +127,7 @@ def train():
     )
     loss_fn = nn.HuberLoss(delta=HUBER_DELTA)
 
-    replay_buffer: collections.deque[tuple[torch.Tensor, str]] = collections.deque(
-        maxlen=REPLAY_BUFFER_CAPACITY
-    )
+    replay_buffer = ReplayBuffer(REPLAY_BUFFER_CAPACITY, NUM_PARALLEL_GAMES, N_STEP, GAMMA)
 
     envs = [ChessEnvironment(device="cpu") for _ in range(NUM_PARALLEL_GAMES)]
 
@@ -88,7 +141,7 @@ def train():
     loss_val = None
 
     print(
-        f"Starting {NUM_PARALLEL_GAMES} parallel self-play environments for 1-step Double Value Iteration "
+        f"Starting {NUM_PARALLEL_GAMES} parallel self-play environments for {N_STEP}-step Double Value Iteration "
         f"(HuberLoss delta={HUBER_DELTA}, {UPDATES_PER_ROLLOUT} updates/rollout, "
         f"batch={BATCH_SIZE}, tau={TARGET_TAU})..."
     )
@@ -105,8 +158,16 @@ def train():
                 actions = agent.select_actions_batch(envs)
 
                 for i, env in enumerate(envs):
-                    replay_buffer.append((pre_states[i], pre_fens[i]))
                     _, reward, terminated, truncated = env.step(actions[i])
+                    replay_buffer.push(
+                        env_idx=i,
+                        pre_state=pre_states[i],
+                        pre_fen=pre_fens[i],
+                        reward=reward,
+                        next_fen=env.board.fen(),
+                        terminated=terminated,
+                        truncated=truncated,
+                    )
                     collected_steps += 1
 
                     if terminated or truncated:
@@ -126,11 +187,13 @@ def train():
 
             rollout_loss_sum = 0.0
             for _ in range(UPDATES_PER_ROLLOUT):
-                samples = random.sample(replay_buffer, BATCH_SIZE)
-                states_batch = torch.stack([s[0] for s in samples]).to(DEVICE)
-                fens_batch = [s[1] for s in samples]
-
-                targets_batch = agent.compute_double_targets(fens_batch, target_vit)
+                states_batch, targets_batch, boot_fens, boot_idx, boot_gamma = replay_buffer.sample(
+                    BATCH_SIZE, DEVICE
+                )
+                if boot_fens:
+                    targets_batch[boot_idx] += boot_gamma * compute_double_targets(
+                        agent, boot_fens, target_vit
+                    )
 
                 value_vit.train()
                 value_vit.reset_noise()
