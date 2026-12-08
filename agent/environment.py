@@ -1,3 +1,5 @@
+import random
+
 import chess
 import numpy as np
 import torch
@@ -54,15 +56,34 @@ class ChessEnvironment:
         self,
         device: torch.device | str | None = None,
         dtype: torch.dtype = torch.uint8,
-        fen: str | None = chess.STARTING_FEN,
+        fen: str | None = None,
+        max_opening_plies: int = 0,
     ):
         self.device = get_device() if device is None else torch.device(device)
         self.dtype = dtype
-        self.board = chess.Board(fen=fen)
+        self.max_opening_plies = max(0, max_opening_plies)
+        self.board = chess.Board()
         self.steps = 0
+        self.reset(fen=fen)
 
-    def reset(self, fen: str | None = chess.STARTING_FEN) -> torch.Tensor:
-        self.board.set_fen(fen) if fen else self.board.reset()
+    def _randomize_opening(self) -> None:
+        """Plays 0..max_opening_plies random legal moves from the starting position."""
+        for _ in range(random.randint(0, self.max_opening_plies)):
+            legal_moves = list(self.board.legal_moves)
+            if not legal_moves:
+                break
+            self.board.push(random.choice(legal_moves))
+            if self.board.outcome(claim_draw=False) is not None:
+                self.board.pop()
+                break
+
+    def reset(self, fen: str | None = None) -> torch.Tensor:
+        if fen is not None:
+            self.board.set_fen(fen)
+        else:
+            self.board.reset()
+            if self.max_opening_plies > 0:
+                self._randomize_opening()
         self.steps = 0
         return self.get_state_tensor()
 

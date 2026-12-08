@@ -31,6 +31,7 @@ TOTAL_UPDATES = 2_000
 CHECKPOINT_INTERVAL = 250
 LOG_INTERVAL = 10
 PRETRAINED_NOISE_STD = 0.2
+OPENING_MAX_PLIES = 4
 DEVICE = get_device()
 
 
@@ -129,7 +130,10 @@ def train():
 
     replay_buffer = ReplayBuffer(REPLAY_BUFFER_CAPACITY, NUM_PARALLEL_GAMES, N_STEP, GAMMA)
 
-    envs = [ChessEnvironment(device="cpu") for _ in range(NUM_PARALLEL_GAMES)]
+    envs = [
+        ChessEnvironment(device="cpu", max_opening_plies=OPENING_MAX_PLIES)
+        for _ in range(NUM_PARALLEL_GAMES)
+    ]
 
     all_rewards = []
     value_losses = []
@@ -143,7 +147,7 @@ def train():
     print(
         f"Starting {NUM_PARALLEL_GAMES} parallel self-play environments for {N_STEP}-step Double Value Iteration "
         f"(HuberLoss delta={HUBER_DELTA}, {UPDATES_PER_ROLLOUT} updates/rollout, "
-        f"batch={BATCH_SIZE}, tau={TARGET_TAU})..."
+        f"batch={BATCH_SIZE}, tau={TARGET_TAU}, opening_plies=0-{OPENING_MAX_PLIES})..."
     )
     batch_start_time = time.perf_counter()
     collected_steps = 0
