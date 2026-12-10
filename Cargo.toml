@@ -1,0 +1,15 @@
+[package]
+name = "chess-bot-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[lib]
+name = "_native"
+path = "engine/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.28", features = ["extension-module"] }
+shakmaty = "0.30.3"

@@ -5,7 +5,6 @@ description = "A Chess Bot."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "chess>=1.11.2",
     "gymnasium>=1.4.0",
     "kagglehub>=1.0.1",
     "matplotlib>=3.11.0",
@@ -18,4 +17,20 @@ dependencies = [
 ]
 
 [[tool.uv.index]]
+name = "pytorch-cu124"
 url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu124", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }
+torchaudio = { index = "pytorch-cu124", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }
+torchvision = { index = "pytorch-cu124", marker = "sys_platform == 'win32' or sys_platform == 'linux'" }
+
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+module-name = "chess._native"
+python-packages = ["agent", "chess"]
+include = ["play.py", "utils.py"]

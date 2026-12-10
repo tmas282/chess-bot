@@ -1,9 +1,8 @@
 import random
 
-import chess
-import numpy as np
 import torch
 
+from chess import chess
 from utils import get_device
 
 
@@ -13,12 +12,12 @@ class ChessEnvironment:
 
     @staticmethod
     def board_to_tensor(
-        board: chess.Board,
+        board: chess.Board | str,
         device: torch.device | str | None = None,
         dtype: torch.dtype = torch.uint8,
     ) -> torch.Tensor:
         """
-        Encodes board state into a (17, 8, 8) tensor via early fusion:
+        Encodes a board or FEN into a (17, 8, 8) tensor via early fusion:
           - Planes 0-5:   White pieces (P, N, B, R, Q, K)
           - Planes 6-11:  Black pieces (P, N, B, R, Q, K)
           - Plane 12:     Turn (1.0 for White, 0.0 for Black)
@@ -30,27 +29,9 @@ class ChessEnvironment:
         if device is None:
             device = get_device()
 
-        planes = np.zeros((17, 64), dtype=np.uint8)
-
-        for piece_type in range(1, 7):
-            for sq in board.pieces(piece_type, chess.WHITE):
-                planes[piece_type - 1, sq] = 1
-            for sq in board.pieces(piece_type, chess.BLACK):
-                planes[piece_type + 5, sq] = 1
-
-        if board.turn == chess.WHITE:
-            planes[12, :] = 1
-        if board.has_queenside_castling_rights(chess.WHITE):
-            planes[13, :] = 1
-        if board.has_kingside_castling_rights(chess.WHITE):
-            planes[14, :] = 1
-        if board.has_queenside_castling_rights(chess.BLACK):
-            planes[15, :] = 1
-        if board.has_kingside_castling_rights(chess.BLACK):
-            planes[16, :] = 1
-
-        planes = np.reshape(planes, shape=(17, 8, 8))
-        return torch.tensor(planes, device=device, dtype=dtype)
+        encoded = chess.encode_fen(board) if isinstance(board, str) else board.encode()
+        planes = torch.frombuffer(encoded, dtype=torch.uint8).reshape(17, 8, 8)
+        return planes.to(device=device, dtype=dtype)
 
     def __init__(
         self,

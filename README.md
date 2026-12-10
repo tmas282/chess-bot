@@ -1,6 +1,6 @@
 # Chess AI Bot
 
-A clean, from-scratch Python implementation of a chess-playing bot built using PyTorch, core Machine Learning and Conventional Advanced Algorithmic principles. 
+A chess-playing bot with Rust move generation and alpha-beta minimax, plus batched PyTorch inference and training in Python. The Rust backend uses [Shakmaty](https://crates.io/crates/shakmaty) for standard chess rules and notation.
 
 This project was developed as a deep-dive learning exercise to thoroughly understand neural network architectures, policy/value estimation, and state representation in complex, adversarial board games.
 
@@ -12,7 +12,9 @@ This project uses [uv](https://github.com/astral-sh/uv), an extremely fast Pytho
 
 #### Prerequisites:
 
-Ensure you have Python 3.10+ and `uv` installed. If you don't have `uv` yet, install it via:
+Install Python 3.12, Rust 1.97 or newer with Cargo, and `uv` for the same operating system. On Windows, use the MSVC Rust toolchain and the C++ build tools.
+
+If you don't have `uv` yet, install it via:
 
 ```bash
 # macOS/Linux
@@ -51,6 +53,8 @@ source .venv/bin/activate
 ```bash
 uv sync
 ```
+
+`uv sync` builds the Rust extension. Rebuild after editing Rust with `uv sync --reinstall-package chess-bot`.
 
 ---
 

@@ -3,10 +3,10 @@ import copy
 import os
 import time
 
-import chess
 import torch
 from torch import nn
 
+from chess import chess
 from agent.buffer import ReplayBuffer
 from agent.environment import ChessEnvironment
 from agent.value_agent import ValueIterationAgent

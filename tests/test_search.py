@@ -1,14 +1,14 @@
 import unittest
 
-import chess
 import torch
 from torch import nn
 
 import play
+from chess import chess
 from agent.environment import ChessEnvironment
+from agent.search import MinimaxSearch
 from agent.value_agent import ValueIterationAgent
 from agent.value_vit import ValueViT
-from minimax import MinimaxSearch
 
 
 class MaterialMockModel(nn.Module):
@@ -274,19 +274,21 @@ class TestMinimaxSearch(unittest.TestCase):
 
     def test_terminal_outcome_repetition_and_fifty_move_draw(self) -> None:
         self.assertEqual(MinimaxSearch.DEFAULT_DEPTH, 4)
+        agent = ValueIterationAgent(model=ConstantMockModel(50.0), device="cpu")
+        claims = MinimaxSearch(agent, depth=1, claim_draw=True)
+        no_claims = MinimaxSearch(agent, depth=1, claim_draw=False)
 
-        # 3-fold repetition detection when claim_draw=True
         rep_board = chess.Board()
-        for _ in range(2):
-            for san in ("Nf3", "Nf6", "Ng1", "Ng8"):
-                rep_board.push_san(san)
-        self.assertEqual(MinimaxSearch._terminal_outcome(rep_board, claim_draw=True), (True, 0.0))
-        self.assertEqual(MinimaxSearch._terminal_outcome(rep_board, claim_draw=False), (False, 0.0))
+        for san in ("Nf3", "Nf6", "Ng1", "Ng8", "Nf3", "Nf6", "Ng1"):
+            rep_board.push_san(san)
+        result = claims.search(rep_board)
+        self.assertEqual(rep_board.san(result.best_move), "Ng8")
+        self.assertEqual(result.score, 0.0)
+        self.assertAlmostEqual(no_claims.search(rep_board).score, 50.0 * agent.gamma)
 
-        # 50-move draw detection when halfmove_clock >= 100 and claim_draw=True
-        fifty_board = chess.Board("4k3/8/8/8/8/8/8/4K2R w K - 100 60")
-        self.assertEqual(MinimaxSearch._terminal_outcome(fifty_board, claim_draw=True), (True, 0.0))
-        self.assertEqual(MinimaxSearch._terminal_outcome(fifty_board, claim_draw=False), (False, 0.0))
+        fifty_board = chess.Board("4k3/8/8/8/8/8/8/4K2R w K - 99 60")
+        self.assertEqual(claims.search(fifty_board).score, 0.0)
+        self.assertAlmostEqual(no_claims.search(fifty_board).score, 50.0 * agent.gamma)
 
     def test_play_cli_parsing_and_human_move_parser(self) -> None:
         defaults = play.parse_args([])

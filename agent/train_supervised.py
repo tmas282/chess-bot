@@ -3,7 +3,6 @@ import math
 import os
 import time
 
-import chess
 import kagglehub
 import polars as pl
 import torch
@@ -151,8 +150,7 @@ class ChessValueDataset(Dataset):
         return len(self.fens)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        board = chess.Board(self.fens[idx])
-        state_tensor = ChessEnvironment.board_to_tensor(board, device="cpu")
+        state_tensor = ChessEnvironment.board_to_tensor(self.fens[idx], device="cpu")
         target_tensor = torch.tensor([self.targets[idx]], dtype=torch.float32)
         return state_tensor, target_tensor
 

@@ -1,7 +1,7 @@
-import chess
 import torch
 from torch import nn
 
+from chess import chess
 from agent.environment import ChessEnvironment
 from agent.value_vit import ValueViT
 from utils import get_device
@@ -82,7 +82,7 @@ class ValueIterationAgent:
     def score_tensors(
         self,
         model: nn.Module,
-        tensors: list[torch.Tensor],
+        tensors: list[torch.Tensor] | torch.Tensor,
         env_ids: list[int] | None = None,
     ) -> list[float]:
         """Evaluates board tensors in bounded chunks without tracking gradients."""
@@ -90,7 +90,9 @@ class ValueIterationAgent:
         with torch.no_grad():
             for start in range(0, len(tensors), self.eval_chunk_size):
                 end = start + self.eval_chunk_size
-                batch = torch.stack(tensors[start:end]).to(self.device)
+                chunk = tensors[start:end]
+                batch = chunk if isinstance(chunk, torch.Tensor) else torch.stack(chunk)
+                batch = batch.to(self.device)
                 if env_ids is not None and isinstance(model, ValueViT):
                     id_tensor = torch.tensor(env_ids[start:end], device=self.device, dtype=torch.long)
                     preds = model(batch, env_ids=id_tensor)
