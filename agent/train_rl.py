@@ -1,3 +1,4 @@
+import argparse
 import copy
 import os
 import time
@@ -14,20 +15,20 @@ from utils import get_device, load_checkpoint, plot_training_metrics, save_check
 
 # Hyperparameters
 # Total transitions collected = TOTAL_UPDATES * ROLLOUT_STEPS_PER_UPDATE * NUM_PARALLEL_GAMES
-LEARNING_RATE = 1.5e-4
+LEARNING_RATE = 1e-4
 WEIGHT_DECAY = 0.001
 GAMMA = 0.99
 N_STEP = 4
 TARGET_TAU = 0.005
 UPDATES_PER_ROLLOUT = 4
 HUBER_DELTA = 10.0
-EVAL_CHUNK_SIZE = 4096
+EVAL_CHUNK_SIZE = 2048
 NUM_PARALLEL_GAMES = 256
-REPLAY_BUFFER_CAPACITY = 200_000
-MIN_REPLAY_SIZE = 2048
-BATCH_SIZE = 256
+REPLAY_BUFFER_CAPACITY = 400_000
+MIN_REPLAY_SIZE = 1024
+BATCH_SIZE = 128
 ROLLOUT_STEPS_PER_UPDATE = 10
-TOTAL_UPDATES = 2_000
+TOTAL_UPDATES = 10_000
 CHECKPOINT_INTERVAL = 250
 LOG_INTERVAL = 10
 PRETRAINED_NOISE_STD = 0.2
@@ -96,12 +97,24 @@ def compute_double_targets(
     return targets
 
 
-def train():
+def train(resume_from: str | None = None):
     print(f"Initializing ValueViT model on {DEVICE}...")
     value_vit = ValueViT().to(DEVICE)
 
+    optimizer = torch.optim.AdamW(
+        value_vit.parameters(),
+        lr=LEARNING_RATE,
+        weight_decay=WEIGHT_DECAY,
+    )
+    completed_updates = 0
     supervised_checkpoint = os.path.join("checkpoints", "checkpoint_supervised_final.pt")
-    if os.path.isfile(supervised_checkpoint):
+    if resume_from is not None:
+        completed_updates = load_checkpoint(resume_from, value_vit, optimizer, device=DEVICE)
+        if completed_updates >= TOTAL_UPDATES:
+            print(f"Checkpoint already reached the training limit of {TOTAL_UPDATES} updates.")
+            return
+        print(f"Resuming at update {completed_updates + 1} of {TOTAL_UPDATES}.")
+    elif os.path.isfile(supervised_checkpoint):
         print(f"Loading pretrained supervised weights from: {supervised_checkpoint}")
         load_checkpoint(supervised_checkpoint, value_net=value_vit, device=DEVICE)
         value_vit.reset_sigma(std_init=PRETRAINED_NOISE_STD)
@@ -121,11 +134,6 @@ def train():
         eval_chunk_size=EVAL_CHUNK_SIZE,
     )
 
-    optimizer = torch.optim.AdamW(
-        value_vit.parameters(),
-        lr=LEARNING_RATE,
-        weight_decay=WEIGHT_DECAY,
-    )
     loss_fn = nn.HuberLoss(delta=HUBER_DELTA)
 
     replay_buffer = ReplayBuffer(REPLAY_BUFFER_CAPACITY, NUM_PARALLEL_GAMES, N_STEP, GAMMA)
@@ -141,7 +149,7 @@ def train():
     black_wins = 0
     draws = 0
     total_games = 0
-    update = 0
+    update = completed_updates
     loss_val = None
 
     print(
@@ -153,7 +161,7 @@ def train():
     collected_steps = 0
 
     try:
-        for update in range(1, TOTAL_UPDATES + 1):
+        for update in range(completed_updates + 1, TOTAL_UPDATES + 1):
             # 1. Self-Play Rollout Phase
             value_vit.train()  # Keep train mode enabled so NoisyLinear samples parameter noise
             for _ in range(ROLLOUT_STEPS_PER_UPDATE):
@@ -259,4 +267,6 @@ def train():
 
 
 if __name__ == "__main__":
-    train()
+    parser = argparse.ArgumentParser(description="Train the chess value model with self-play.")
+    parser.add_argument("--resume", metavar="CHECKPOINT", help="Resume from an RL checkpoint.")
+    train(resume_from=parser.parse_args().resume)

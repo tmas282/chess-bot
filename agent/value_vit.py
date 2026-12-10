@@ -56,8 +56,8 @@ class ValueViT(nn.Module):
         - Plane 16:     Black Kingside castling rights (1.0 or 0.0)
     - Output: Tensor of shape (B, 1) representing unbounded White-centric expected return
     """
-    def __init__(self, img_size=8, in_channels=17, patch_size=1, embed_dim=128,
-        num_heads=4, depth=3, mlp_dim=256):
+    def __init__(self, img_size=8, in_channels=17, patch_size=1, embed_dim=256,
+        num_heads=8, depth=4, mlp_dim=512):
         super().__init__()
         self.patch_embedding = PatchEmbedding(patch_size, in_channels, embed_dim)
         self.pos_encoding = PositionalEncoding(embed_dim, (img_size // patch_size) ** 2)
