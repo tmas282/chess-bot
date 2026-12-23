@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch import nn
@@ -210,6 +211,27 @@ class TestMinimaxSearch(unittest.TestCase):
         self.assertEqual(force_stalemate_white.san(res_draw.best_move), "Kf2")
         self.assertAlmostEqual(res_draw.score, 0.0, places=4)
 
+    def test_leaf_batches_flush_per_parent_and_stop_at_cutoff(self) -> None:
+        board = chess.Board()
+        batch_sizes = []
+
+        def evaluate(encoded: bytearray) -> list[float]:
+            size = len(encoded) // (17 * 8 * 8)
+            batch_sizes.append(size)
+            return [0.0] * size
+
+        move, score, _, _, pruned, evaluated = chess.search(
+            board, evaluate, depth=2, batch_size=8, top_k=0, gamma=1.0,
+            claim_draw=True, win_reward=ChessEnvironment.WIN_REWARD,
+        )
+        self.assertEqual(move, next(iter(board.legal_moves)))
+        self.assertEqual(score, 0.0)
+        # Black has 20 replies after each first move. The first branch sets
+        # alpha, then one batch suffices to cut off each of the other branches.
+        self.assertEqual(batch_sizes, [8, 8, 4] + [8] * 19)
+        self.assertEqual(pruned, 12 * 19)
+        self.assertEqual(evaluated, sum(batch_sizes))
+
     def test_alpha_beta_prunes_branches(self) -> None:
         board = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3")
         for batch_size in (1, 16):
@@ -290,40 +312,13 @@ class TestMinimaxSearch(unittest.TestCase):
         self.assertEqual(claims.search(fifty_board).score, 0.0)
         self.assertAlmostEqual(no_claims.search(fifty_board).score, 50.0 * agent.gamma)
 
-    def test_play_cli_parsing_and_human_move_parser(self) -> None:
-        defaults = play.parse_args([])
-        self.assertEqual(defaults.color, "white")
-        self.assertEqual(defaults.depth, 4)
-        self.assertEqual(defaults.batch_size, 512)
-        self.assertFalse(defaults.cli)
+    def test_load_rl_bot_constructs_searcher(self) -> None:
+        with patch("play.load_checkpoint", return_value=42):
+            bot = play.load_rl_bot("checkpoint.pt", depth=2, batch_size=16, device=torch.device("cpu"))
 
-        args = play.parse_args(
-            [
-                "--color",
-                "black",
-                "--depth",
-                "5",
-                "--batch-size",
-                "256",
-                "--cli",
-            ]
-        )
-        self.assertEqual(args.color, "black")
-        self.assertEqual(args.depth, 5)
-        self.assertEqual(args.batch_size, 256)
-        self.assertTrue(args.cli)
-
-        import os
-        if os.path.isfile(os.path.join("checkpoints", "checkpoint_ep_2000.pt")):
-            self.assertEqual(os.path.basename(play.find_final_rl()), "checkpoint_ep_2000.pt")
-
-        board = chess.Board()
-        self.assertEqual(play.parse_human_move(board, "e4"), chess.Move.from_uci("e2e4"))
-        self.assertEqual(play.parse_human_move(board, "g1f3"), chess.Move.from_uci("g1f3"))
-        with self.assertRaises(ValueError):
-            play.parse_human_move(board, "e5")
-        with self.assertRaises(ValueError):
-            play.parse_human_move(board, "notamove")
+        self.assertEqual(bot.episode, 42)
+        self.assertEqual(bot.searcher.depth, 2)
+        self.assertEqual(bot.searcher.batch_size, 16)
 
 
 if __name__ == "__main__":

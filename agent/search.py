@@ -27,7 +27,7 @@ class MinimaxSearch:
     """Run alpha-beta minimax in Rust with batched PyTorch leaf evaluation."""
 
     DEFAULT_DEPTH: int = 4
-    DEFAULT_BATCH_SIZE: int = 512
+    DEFAULT_BATCH_SIZE: int = 32
 
     def __init__(
         self,
@@ -49,6 +49,7 @@ class MinimaxSearch:
         self.depth = depth
         self.batch_size = batch_size
         self.claim_draw = claim_draw
+        self.win_reward = ChessEnvironment.WIN_REWARD
         self.gamma = resolved_gamma
 
     def select_move(self, board: chess.Board, depth: int | None = None) -> chess.Move:
@@ -83,7 +84,7 @@ class MinimaxSearch:
                 top_k=max(0, top_k),
                 gamma=self.gamma,
                 claim_draw=self.claim_draw,
-                win_reward=ChessEnvironment.WIN_REWARD,
+                win_reward=self.win_reward,
             )
         finally:
             if vit_model is not None:

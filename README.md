@@ -74,3 +74,19 @@ To hop inside the container and manually interact with the files, run tests, or 
 docker run --gpus all -it chess-bot /bin/bash
 ```
 Once inside the shell, the virtual environment is already loaded into your PATH, so you can run Python scripts directly (e.g., python your_script.py).
+
+## Search performance test
+
+Run this opt-in benchmark from the repository root in PowerShell. It uses the latest RL checkpoint by default and writes one CSV row per position, depth, batch size, repeat, and device. The CSV includes wall-clock time, neural-network calls and positions, pruning counts, and the selected move. The benchmark has no timing thresholds and is excluded from unittest discovery.
+
+```powershell
+uv run python -m tests.benchmark_search --device all --depths 2 3 --batch-sizes 1 8 16 32 512 --output search_benchmark.csv
+```
+
+Use `--device cpu` or `--device cuda` for a single device. With `all`, the benchmark runs on CPU and also uses CUDA when available. `--checkpoint` selects a specific checkpoint, and `--repeats` sets the number of measurements per configuration (default 3).
+
+Launch the game and set the device, maximum depth, and batch size under **Search settings**. Use **Load checkpoint** to select a model.
+
+```powershell
+uv run python play.py
+```

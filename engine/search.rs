@@ -1,322 +1,288 @@
-use std::{cell::RefCell, rc::Rc};
+use shakmaty::{Chess, Color, Move, Position, san::SanPlus};
 
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyByteArray};
-use shakmaty::{Color, Move as ChessMove, Position, san::SanPlus};
+use crate::board::{Board, ordered_moves};
 
-use crate::board::{Board, Move, encode, ordered_moves};
-
-type NodeRef = Rc<RefCell<Node>>;
-type SearchOutput = (Move, f64, Vec<(String, f64)>, usize, usize, usize);
-
-struct Parent {
-    node: NodeRef,
-    move_index: usize,
+pub(crate) enum SearchError {
+    NoLegalMoves,
+    EvaluationFailed,
+    InvalidScores,
 }
 
-struct Node {
-    parent: Option<Parent>,
-    moves: Vec<ChessMove>,
-    ply: usize,
-    maximizing: bool,
-    alpha: f64,
-    beta: f64,
-    next_move: usize,
-    pending: usize,
-    best: Option<(usize, f64)>,
-    root_scores: Vec<(usize, f64)>,
-    pruned: bool,
-    resolved: bool,
+pub(crate) trait Evaluator {
+    // Return one score per position, in the same order as the input.
+    fn evaluate(&mut self, positions: &[Chess]) -> Result<Vec<f64>, SearchError>;
 }
 
-impl Node {
-    fn new(
-        parent: Option<Parent>,
-        moves: Vec<ChessMove>,
-        ply: usize,
-        maximizing: bool,
-        alpha: f64,
-        beta: f64,
-    ) -> NodeRef {
-        Rc::new(RefCell::new(Self {
-            parent,
-            moves,
-            ply,
-            maximizing,
-            alpha,
-            beta,
-            next_move: 0,
-            pending: 0,
-            best: None,
-            root_scores: Vec::new(),
-            pruned: false,
-            resolved: false,
-        }))
-    }
-
-    fn prune(&mut self, pruned_branches: &mut usize) {
-        *pruned_branches += self.moves.len() - self.next_move;
-        self.next_move = self.moves.len();
-        self.pruned = true;
-    }
-
-    fn apply_score(&mut self, move_index: usize, score: f64, pruned_branches: &mut usize) {
-        if self.pruned || self.resolved {
-            return;
-        }
-        if self.parent.is_none() {
-            self.root_scores.push((move_index, score));
-        }
-        let better = match self.best {
-            None => true,
-            Some((index, best)) if score == best => move_index < index,
-            Some((_, best)) if self.maximizing => score > best,
-            Some((_, best)) => score < best,
-        };
-        if better {
-            self.best = Some((move_index, score));
-        }
-        if self.maximizing {
-            self.alpha = self.alpha.max(score);
-        } else {
-            self.beta = self.beta.min(score);
-        }
-        if self.alpha >= self.beta {
-            self.prune(pruned_branches);
-        }
-    }
-}
-
-fn resolve_upward(mut current: NodeRef, pruned_branches: &mut usize) {
-    loop {
-        let (parent, move_index, best) = {
-            let mut node = current.borrow_mut();
-            if node.resolved || node.pending != 0 || node.next_move < node.moves.len() {
-                return;
-            }
-            node.resolved = true;
-            let Some(parent) = &node.parent else {
-                return;
-            };
-            (parent.node.clone(), parent.move_index, node.best)
-        };
-        {
-            let mut node = parent.borrow_mut();
-            node.pending -= 1;
-            if let Some((_, score)) = best {
-                node.apply_score(move_index, score, pruned_branches);
-            }
-        }
-        current = parent;
-    }
-}
-
-struct PendingLeaf {
-    parent: NodeRef,
-    move_index: usize,
-    ply: usize,
+pub(crate) struct SearchResult {
+    pub(crate) best_move: Move,
+    pub(crate) score: f64,
+    pub(crate) candidates: Vec<(String, f64)>,
+    pub(crate) nodes_visited: usize,
+    pub(crate) pruned_branches: usize,
+    pub(crate) leaf_evaluations: usize,
 }
 
 #[derive(Default)]
 struct SearchStats {
     nodes_visited: usize,
     pruned_branches: usize,
-    leaf_batches: usize,
+    leaf_evaluations: usize,
 }
 
-struct SearchOptions {
-    depth: usize,
-    batch_size: usize,
-    top_k: usize,
+fn terminal_score(
+    board: &Board,
+    has_moves: bool,
+    claim_draw: bool,
+    win_reward: f64,
+) -> Option<f64> {
+    let outcome = board.terminal_outcome(has_moves, claim_draw)?;
+    let score = match outcome.winner {
+        Some(true) => win_reward,
+        Some(false) => -win_reward,
+        None => 0.0,
+    };
+    Some(score)
+}
+
+fn evaluate_positions(
+    evaluator: &mut dyn Evaluator,
+    positions: &[Chess],
+) -> Result<Vec<f64>, SearchError> {
+    let scores = evaluator.evaluate(positions)?;
+    if scores.len() != positions.len() || scores.iter().any(|score| !score.is_finite()) {
+        return Err(SearchError::InvalidScores);
+    }
+    Ok(scores)
+}
+
+// Score one group of siblings, keeping terminal rewards in move order.
+fn evaluate_leaf_children(
+    board: &mut Board,
+    moves: &[Move],
+    ply: usize,
     gamma: f64,
     claim_draw: bool,
     win_reward: f64,
+    stats: &mut SearchStats,
+    evaluator: &mut dyn Evaluator,
+) -> Result<Vec<f64>, SearchError> {
+    let mut scores = vec![0.0; moves.len()];
+    let mut positions = Vec::new();
+    let mut indexes = Vec::new();
+    let terminal_discount = gamma.powf((ply - 1) as f64);
+    let leaf_discount = gamma.powf(ply as f64);
+
+    for (index, &chess_move) in moves.iter().enumerate() {
+        board.play(chess_move);
+        stats.nodes_visited += 1;
+        let has_moves = !board.position.legal_moves().is_empty();
+        if let Some(score) = terminal_score(board, has_moves, claim_draw, win_reward) {
+            scores[index] = terminal_discount * score;
+        } else {
+            positions.push(board.position.clone());
+            indexes.push(index);
+        }
+        board.undo();
+    }
+
+    // Flush this group even when it contains fewer positions than the cap.
+    if !positions.is_empty() {
+        let batch_scores = evaluate_positions(evaluator, &positions)?;
+        stats.leaf_evaluations += positions.len();
+        for (index, score) in indexes.into_iter().zip(batch_scores) {
+            scores[index] = leaf_discount * score;
+        }
+    }
+    Ok(scores)
 }
 
-fn run_search(
-    mut board: Board,
-    options: SearchOptions,
-    evaluate: impl Fn(&[u8]) -> PyResult<Vec<f64>>,
-) -> PyResult<SearchOutput> {
-    let moves = ordered_moves(&board.position, &board.position.legal_moves());
-    if moves.is_empty() {
-        return Err(PyValueError::new_err(
-            "No legal moves available in the current position.",
-        ));
+// Scores are from White's perspective: White maximizes, Black minimizes.
+// Each recursive call restores the board before returning.
+fn minimax(
+    board: &mut Board,
+    ply: usize,
+    mut alpha: f64,
+    mut beta: f64,
+    max_depth: usize,
+    batch_size: usize,
+    gamma: f64,
+    claim_draw: bool,
+    win_reward: f64,
+    stats: &mut SearchStats,
+    evaluator: &mut dyn Evaluator,
+) -> Result<f64, SearchError> {
+    let legal_moves = board.position.legal_moves();
+    if let Some(score) = terminal_score(board, !legal_moves.is_empty(), claim_draw, win_reward) {
+        // The reward is received on the move leading to this position.
+        return Ok(gamma.powf((ply - 1) as f64) * score);
     }
 
     let maximizing = board.position.turn() == Color::White;
-    let root = Node::new(None, moves, 0, maximizing, f64::NEG_INFINITY, f64::INFINITY);
-    let mut stack = vec![Rc::clone(&root)];
-    let mut leaves: Vec<PendingLeaf> = Vec::new();
-    let mut encoded = Vec::new();
-    let mut stats = SearchStats::default();
-    let discount: Vec<f64> = (0..=options.depth)
-        .map(|ply| options.gamma.powf(ply as f64))
-        .collect();
-
-    while !stack.is_empty() || !leaves.is_empty() {
-        while let Some(current) = stack.last().cloned() {
-            if leaves.len() == options.batch_size {
+    let moves = ordered_moves(&board.position, &legal_moves);
+    if ply + 1 == max_depth {
+        let mut best = if maximizing {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        let mut remaining = moves.len();
+        for chunk in moves.chunks(batch_size) {
+            let scores = evaluate_leaf_children(
+                board, chunk, max_depth, gamma, claim_draw, win_reward, stats, evaluator,
+            )?;
+            remaining -= chunk.len();
+            if maximizing {
+                best = scores.into_iter().fold(best, f64::max);
+                alpha = alpha.max(best);
+            } else {
+                best = scores.into_iter().fold(best, f64::min);
+                beta = beta.min(best);
+            }
+            if alpha >= beta {
+                stats.pruned_branches += remaining;
                 break;
             }
-            let mut node = current.borrow_mut();
-            if node.resolved || node.next_move == node.moves.len() {
-                stack.pop();
-                if node.parent.is_some() {
-                    board.undo();
-                }
-                drop(node);
-                resolve_upward(current, &mut stats.pruned_branches);
-                continue;
-            }
-
-            let move_index = node.next_move;
-            node.next_move += 1;
-            board.play(node.moves[move_index]);
-            stats.nodes_visited += 1;
-            let legal = board.position.legal_moves();
-
-            if let Some(outcome) = board.terminal_outcome(!legal.is_empty(), options.claim_draw) {
-                let score = match outcome.winner {
-                    Some(true) => options.win_reward,
-                    Some(false) => -options.win_reward,
-                    None => 0.0,
-                };
-                board.undo();
-                let score = discount[node.ply] * score;
-                node.apply_score(move_index, score, &mut stats.pruned_branches);
-            } else if node.ply + 1 == options.depth {
-                encode(&board.position, &mut encoded);
-                board.undo();
-                node.pending += 1;
-                leaves.push(PendingLeaf {
-                    parent: current.clone(),
-                    move_index,
-                    ply: node.ply + 1,
-                });
-            } else {
-                node.pending += 1;
-                let child = Node::new(
-                    Some(Parent {
-                        node: current.clone(),
-                        move_index,
-                    }),
-                    ordered_moves(&board.position, &legal),
-                    node.ply + 1,
-                    !node.maximizing,
-                    node.alpha,
-                    node.beta,
-                );
-                stack.push(child);
-            }
         }
-
-        if !leaves.is_empty() {
-            let scores = evaluate(&encoded)?;
-            if scores.len() != leaves.len() || scores.iter().any(|score| !score.is_finite()) {
-                return Err(PyValueError::new_err(
-                    "Expected one finite score per leaf position.",
-                ));
-            }
-            stats.leaf_batches += 1;
-            for (leaf, score) in leaves.drain(..).zip(scores) {
-                {
-                    let mut parent = leaf.parent.borrow_mut();
-                    parent.pending -= 1;
-                    parent.apply_score(
-                        leaf.move_index,
-                        discount[leaf.ply] * score,
-                        &mut stats.pruned_branches,
-                    );
-                }
-                resolve_upward(leaf.parent, &mut stats.pruned_branches);
-            }
-            encoded.clear();
-        }
-
-        for pair in stack.windows(2) {
-            let parent = pair[0].borrow();
-            let mut node = pair[1].borrow_mut();
-            if node.pruned || node.resolved {
-                continue;
-            }
-            node.alpha = node.alpha.max(parent.alpha);
-            node.beta = node.beta.min(parent.beta);
-            if parent.pruned || parent.resolved || node.alpha >= node.beta {
-                node.prune(&mut stats.pruned_branches);
-            }
-        }
+        return Ok(best);
     }
 
-    let mut root = root.borrow_mut();
-    let (best_index, score) = root.best.expect("a nonempty root has a score");
-    root.root_scores
-        .sort_unstable_by(|&(left_index, left), &(right_index, right)| {
-            let score_order = if maximizing {
-                right.partial_cmp(&left)
-            } else {
-                left.partial_cmp(&right)
-            };
-            score_order
-                .expect("validated finite score")
-                .then(left_index.cmp(&right_index))
-        });
-    let candidates = root
-        .root_scores
-        .iter()
-        .take(options.top_k)
-        .map(|&(index, score)| {
-            (
-                SanPlus::from_move(board.position.clone(), root.moves[index]).to_string(),
-                score,
-            )
-        })
-        .collect();
-    Ok((
-        Move::from(root.moves[best_index]),
-        score,
-        candidates,
-        stats.nodes_visited,
-        stats.pruned_branches,
-        stats.leaf_batches,
-    ))
+    let mut best = if maximizing {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    };
+    for (searched, &chess_move) in moves.iter().enumerate() {
+        board.play(chess_move);
+        stats.nodes_visited += 1;
+        let result = minimax(
+            board,
+            ply + 1,
+            alpha,
+            beta,
+            max_depth,
+            batch_size,
+            gamma,
+            claim_draw,
+            win_reward,
+            stats,
+            evaluator,
+        );
+        board.undo();
+        let score = result?;
+
+        if maximizing {
+            best = best.max(score);
+            alpha = alpha.max(best);
+        } else {
+            best = best.min(score);
+            beta = beta.min(best);
+        }
+        // The remaining moves cannot change an ancestor's decision.
+        if alpha >= beta {
+            stats.pruned_branches += moves.len() - searched - 1;
+            break;
+        }
+    }
+    return Ok(best);
 }
 
-#[pyfunction]
-#[pyo3(signature = (board, evaluator, *, depth, batch_size, top_k, gamma, claim_draw, win_reward))]
-pub(crate) fn search(
-    py: Python<'_>,
-    board: PyRef<'_, Board>,
-    evaluator: Py<PyAny>,
-    depth: usize,
+pub(crate) fn run_search(
+    mut board: Board,
+    max_depth: usize,
     batch_size: usize,
     top_k: usize,
     gamma: f64,
     claim_draw: bool,
     win_reward: f64,
-) -> PyResult<SearchOutput> {
-    if depth == 0 || batch_size == 0 {
-        return Err(PyValueError::new_err(
-            "Search depth and batch size must be positive.",
-        ));
+    evaluator: &mut dyn Evaluator,
+) -> Result<SearchResult, SearchError> {
+    let moves = ordered_moves(&board.position, &board.position.legal_moves());
+    if moves.is_empty() {
+        return Err(SearchError::NoLegalMoves);
     }
-    let board_snapshot = (*board).clone();
-    drop(board);
-    let options = SearchOptions {
-        depth,
-        batch_size,
-        top_k,
-        gamma,
-        claim_draw,
-        win_reward,
+    let maximizing = board.position.turn() == Color::White;
+    let mut alpha = f64::NEG_INFINITY;
+    let mut beta = f64::INFINITY;
+    let mut best_index = 0;
+    let mut best_score = if maximizing {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
     };
-    py.detach(move || {
-        run_search(board_snapshot, options, |encoded| {
-            Python::attach(|py| {
-                evaluator
-                    .call1(py, (PyByteArray::new(py, encoded),))?
-                    .extract(py)
-            })
-        })
-    })
+    let mut root_scores = Vec::new();
+    let mut stats = SearchStats::default();
+
+    // At depth one the root itself is the parent of the leaves.
+    let mut leaf_scores = Vec::new();
+    if max_depth == 1 {
+        for chunk in moves.chunks(batch_size) {
+            leaf_scores.extend(evaluate_leaf_children(
+                &mut board, chunk, 1, gamma, claim_draw, win_reward, &mut stats, evaluator,
+            )?);
+        }
+    }
+
+    // Search each root move and remember its score for the candidate list.
+    for (index, &chess_move) in moves.iter().enumerate() {
+        let score = if max_depth == 1 {
+            leaf_scores[index]
+        } else {
+            board.play(chess_move);
+            stats.nodes_visited += 1;
+            let result = minimax(
+                &mut board, 1, alpha, beta, max_depth, batch_size, gamma, claim_draw, win_reward,
+                &mut stats, evaluator,
+            );
+            board.undo();
+            result?
+        };
+
+        root_scores.push((index, score));
+        let improves = if maximizing {
+            score > best_score
+        } else {
+            score < best_score
+        };
+        if improves {
+            best_index = index;
+            best_score = score;
+        }
+        if maximizing {
+            alpha = alpha.max(best_score);
+        } else {
+            beta = beta.min(best_score);
+        }
+    }
+
+    root_scores.sort_by(|left, right| {
+        // Scores of other root moves may be bounds after pruning.
+        if left.0 == right.0 {
+            return std::cmp::Ordering::Equal;
+        }
+        if left.0 == best_index {
+            return std::cmp::Ordering::Less;
+        }
+        if right.0 == best_index {
+            return std::cmp::Ordering::Greater;
+        }
+        let score_order = if maximizing {
+            right.1.total_cmp(&left.1)
+        } else {
+            left.1.total_cmp(&right.1)
+        };
+        return score_order.then(left.0.cmp(&right.0));
+    });
+    let mut candidates = Vec::new();
+    for (index, score) in root_scores.into_iter().take(top_k) {
+        let san = SanPlus::from_move(board.position.clone(), moves[index]).to_string();
+        candidates.push((san, score));
+    }
+    return Ok(SearchResult {
+        best_move: moves[best_index],
+        score: best_score,
+        candidates,
+        nodes_visited: stats.nodes_visited,
+        pruned_branches: stats.pruned_branches,
+        leaf_evaluations: stats.leaf_evaluations,
+    });
 }
