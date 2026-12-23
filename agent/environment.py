@@ -8,7 +8,7 @@ from utils import get_device
 
 class ChessEnvironment:
     CLIP_THRESHOLD = 200
-    WIN_REWARD: float = 100.0
+    WIN_REWARD: float = 1.0
 
     @staticmethod
     def board_to_tensor(
@@ -42,14 +42,16 @@ class ChessEnvironment:
     ):
         self.device = get_device() if device is None else torch.device(device)
         self.dtype = dtype
+        if max_opening_plies == 1:
+            raise ValueError("max_opening_plies must be at least 2 when openings are enabled")
         self.max_opening_plies = max(0, max_opening_plies)
         self.board = chess.Board()
         self.steps = 0
         self.reset(fen=fen)
 
     def _randomize_opening(self) -> None:
-        """Plays 0..max_opening_plies random legal moves from the starting position."""
-        for _ in range(random.randint(0, self.max_opening_plies)):
+        """Plays 2..max_opening_plies random legal moves from the starting position."""
+        for _ in range(random.randint(2, self.max_opening_plies)):
             legal_moves = list(self.board.legal_moves)
             if not legal_moves:
                 break
@@ -59,14 +61,35 @@ class ChessEnvironment:
                 break
 
     def reset(self, fen: str | None = None) -> torch.Tensor:
+        self._play_english = False
+        self._play_black_defense = False
         if fen is not None:
             self.board.set_fen(fen)
         else:
             self.board.reset()
-            if self.max_opening_plies > 0:
-                self._randomize_opening()
+            if self.max_opening_plies >= 2:
+                opening = random.choice(("random", "agent", "english"))
+                if opening == "random":
+                    self._randomize_opening()
+                else:
+                    self._play_english = opening == "english"
+                    # The other third of games already starts with a random reply.
+                    self._play_black_defense = random.choice((False, True))
         self.steps = 0
         return self.get_state_tensor()
+
+    def get_opening_move(self) -> chess.Move | None:
+        """Returns a scripted move for this turn, if the game follows the opening."""
+        if self._play_english and self.steps == 0:
+            move_uci = "c2c4"
+        elif self._play_black_defense and self.steps == 1:
+            first_move = self.board.move_stack[0].uci()
+            move_uci = "d7d6" if first_move == "e2e4" else "g8f6"
+        else:
+            return None
+
+        move = chess.Move.from_uci(move_uci)
+        return move if self.board.is_legal(move) else None
 
     def get_state_tensor(self) -> torch.Tensor:
         return ChessEnvironment.board_to_tensor(self.board, self.device, self.dtype)
@@ -77,7 +100,7 @@ class ChessEnvironment:
     @classmethod
     def board_outcome(cls, board: chess.Board, claim_draw: bool = True) -> tuple[bool, float]:
         """
-        Checks terminal outcome of `board` from White's perspective (+100.0 White win, -100.0 Black win, 0.0 draw).
+        Checks terminal outcome of `board` from White's perspective (+1.0 White win, -1.0 Black win, 0.0 draw).
         Returns: (is_terminal, white_centric_value)
         """
         outcome = board.outcome(claim_draw=claim_draw)
@@ -91,7 +114,7 @@ class ChessEnvironment:
 
     def get_outcome(self, claim_draw: bool = True) -> tuple[bool, float]:
         """
-        Checks terminal outcome from White's perspective (+100.0 White win, -100.0 Black win, 0.0 draw).
+        Checks terminal outcome from White's perspective (+1.0 White win, -1.0 Black win, 0.0 draw).
         Returns: (is_terminal, white_centric_value)
         """
         return self.board_outcome(self.board, claim_draw=claim_draw)

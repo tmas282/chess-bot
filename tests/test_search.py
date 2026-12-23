@@ -191,14 +191,14 @@ class TestMinimaxSearch(unittest.TestCase):
         expected_mate2_score = (self.agent.gamma ** 2) * ChessEnvironment.WIN_REWARD
         self.assertAlmostEqual(res.score, expected_mate2_score, places=4)
 
-        # If both mate-in-1 (Re8#) and other moves exist, depth 3 must strictly prefer mate-in-1 (+100.0)
+        # If both mate-in-1 (Re8#) and other moves exist, depth 3 must strictly prefer mate-in-1 (+1.0)
         mate_1 = chess.Board("6k1/5ppp/8/8/8/8/6P1/4R1K1 w - - 0 1")
         res_fast = MinimaxSearch(self.agent, depth=3, batch_size=256).search(mate_1)
         self.assertEqual(mate_1.san(res_fast.best_move), "Re8#")
         self.assertAlmostEqual(res_fast.score, ChessEnvironment.WIN_REWARD, places=4)
 
     def test_stalemate_avoidance_and_seeking(self) -> None:
-        # Classic stalemate trap: White Kf6, Qg5; Black Kh8. Qg5-g6 is stalemate (0.0), Qg5-g7# is mate (+100.0).
+        # Classic stalemate trap: White Kf6, Qg5; Black Kh8. Qg5-g6 is stalemate (0.0), Qg5-g7# is mate (+1.0).
         avoid_stalemate = chess.Board("7k/8/5K2/6Q1/8/8/8/8 w - - 0 1")
         res_win = MinimaxSearch(self.agent, depth=2, batch_size=64).search(avoid_stalemate)
         self.assertEqual(avoid_stalemate.san(res_win.best_move), "Qg7#")

@@ -14,9 +14,9 @@ class ValueIterationAgent:
     successor states directly via a learned ValueViT network with NoisyLinear exploration.
 
     Value semantics (White-Centric expected future return):
-      +100.0: Guaranteed / Expected White victory
+      +1.0: Guaranteed / Expected White victory
          0.0: Draw / Equal position
-      -100.0: Guaranteed / Expected Black victory
+      -1.0: Guaranteed / Expected Black victory
     """
 
     DEFAULT_GAMMA: float = 0.99

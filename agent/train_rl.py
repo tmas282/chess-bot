@@ -21,7 +21,6 @@ GAMMA = 0.99
 N_STEP = 4
 TARGET_TAU = 0.005
 UPDATES_PER_ROLLOUT = 4
-HUBER_DELTA = 10.0
 EVAL_CHUNK_SIZE = 2048
 NUM_PARALLEL_GAMES = 256
 REPLAY_BUFFER_CAPACITY = 400_000
@@ -97,7 +96,11 @@ def compute_double_targets(
     return targets
 
 
-def train(resume_from: str | None = None):
+def train(
+    resume_from: str | None = None,
+    *,
+    max_opening_plies: int = OPENING_MAX_PLIES,
+):
     print(f"Initializing ValueViT model on {DEVICE}...")
     value_vit = ValueViT().to(DEVICE)
 
@@ -134,12 +137,12 @@ def train(resume_from: str | None = None):
         eval_chunk_size=EVAL_CHUNK_SIZE,
     )
 
-    loss_fn = nn.HuberLoss(delta=HUBER_DELTA)
+    loss_fn = nn.MSELoss()
 
     replay_buffer = ReplayBuffer(REPLAY_BUFFER_CAPACITY, NUM_PARALLEL_GAMES, N_STEP, GAMMA)
 
     envs = [
-        ChessEnvironment(device="cpu", max_opening_plies=OPENING_MAX_PLIES)
+        ChessEnvironment(device="cpu", max_opening_plies=max_opening_plies)
         for _ in range(NUM_PARALLEL_GAMES)
     ]
 
@@ -154,8 +157,8 @@ def train(resume_from: str | None = None):
 
     print(
         f"Starting {NUM_PARALLEL_GAMES} parallel self-play environments for {N_STEP}-step Double Value Iteration "
-        f"(HuberLoss delta={HUBER_DELTA}, {UPDATES_PER_ROLLOUT} updates/rollout, "
-        f"batch={BATCH_SIZE}, tau={TARGET_TAU}, opening_plies=0-{OPENING_MAX_PLIES})..."
+        f"(MSELoss, {UPDATES_PER_ROLLOUT} updates/rollout, "
+        f"batch={BATCH_SIZE}, tau={TARGET_TAU}, max_opening_plies={max_opening_plies})..."
     )
     batch_start_time = time.perf_counter()
     collected_steps = 0
@@ -167,10 +170,13 @@ def train(resume_from: str | None = None):
             for _ in range(ROLLOUT_STEPS_PER_UPDATE):
                 pre_states = [env.get_state_tensor() for env in envs]
                 pre_fens = [env.board.fen() for env in envs]
-                actions = agent.select_actions_batch(envs)
+                opening_moves = [env.get_opening_move() for env in envs]
+                agent_envs = [env for env, move in zip(envs, opening_moves) if move is None]
+                agent_moves = iter(agent.select_actions_batch(agent_envs) if agent_envs else ())
 
-                for i, env in enumerate(envs):
-                    _, reward, terminated, truncated = env.step(actions[i])
+                for i, (env, opening_move) in enumerate(zip(envs, opening_moves)):
+                    move = next(agent_moves) if opening_move is None else opening_move
+                    _, reward, terminated, truncated = env.step(move)
                     replay_buffer.push(
                         env_idx=i,
                         pre_state=pre_states[i],

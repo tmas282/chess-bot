@@ -57,8 +57,8 @@ def load_training_data(
 ) -> tuple[list[str], list[float]]:
     """
     Scans parquet files shard-by-shard using Polars and loads:
-      1. Mate-in-1 positions scaled to +/- WIN_REWARD (+/- 100.0).
-      2. Uniformly subsampled non-mate centipawn positions scaled onto [-100, 100]
+      1. Mate-in-1 positions scaled to +/- WIN_REWARD (+/- 1.0).
+      2. Uniformly subsampled non-mate centipawn positions scaled onto [-1, 1]
          via WIN_REWARD * tanh(cp / LICHESS_CP_SCALE).
     """
     parquet_pattern = os.path.join(dataset_dir, "*.parquet")
