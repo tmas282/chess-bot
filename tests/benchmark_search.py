@@ -10,7 +10,7 @@ from typing import TextIO
 import torch
 
 from chess import chess
-from play import find_final_rl, load_rl_bot
+from play import DEFAULT_CHECKPOINT, load_rl_bot
 
 
 POSITIONS = (
@@ -121,10 +121,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.cpu_threads is not None:
         torch.set_num_threads(args.cpu_threads)
 
-    try:
-        checkpoint = args.checkpoint or find_final_rl()
-    except FileNotFoundError as error:
-        parser.error(str(error))
+    checkpoint = args.checkpoint or DEFAULT_CHECKPOINT
     if not Path(checkpoint).is_file():
         parser.error(f"checkpoint file does not exist: {checkpoint}")
     if args.output.resolve() == Path(checkpoint).resolve():

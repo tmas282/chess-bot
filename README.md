@@ -1,92 +1,65 @@
 # Chess AI Bot
 
-A chess-playing bot with Rust move generation and alpha-beta minimax, plus batched PyTorch inference and training in Python. The Rust backend uses [Shakmaty](https://crates.io/crates/shakmaty) for standard chess rules and notation.
+Play chess against a bot that combines a Rust rules engine and alpha-beta search with a PyTorch model. The project explores how to represent chess positions, learn their value from data and self-play, and use that value to choose moves.
 
-This project was developed as a deep-dive learning exercise to thoroughly understand neural network architectures, policy/value estimation, and state representation in complex, adversarial board games.
+[System architecture and diagram](docs/architecture.md)
 
-## 🚀 Quick Setup
+## Requirements
 
-### Method 1: Local Setup (Using uv)
+- Python 3.12 and `uv` for the same operating system.
+- Rust 1.97 or newer with Cargo and a native linker. On Windows, use the MSVC Rust toolchain and C++ build tools.
+- Tkinter and a graphical session for desktop play.
 
-This project uses [uv](https://github.com/astral-sh/uv), an extremely fast Python package installer and resolver, to manage dependencies and virtual environments.
+## Set up the project
 
-#### Prerequisites:
+From the repository root, install the dependencies and build the `chess._native` extension.
 
-Install Python 3.12, Rust 1.97 or newer with Cargo, and `uv` for the same operating system. On Windows, use the MSVC Rust toolchain and the C++ build tools.
-
-If you don't have `uv` yet, install it via:
-
-```bash
-# macOS/Linux
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Windows (PowerShell)
-powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
-```
-
-#### Clone the repository:
-
-```bash
-git clone https://github.com/tmas282/chess-bot.git
-cd chess-bot
-```
-
-#### Create a virtual environment:
-Using uv, you can spin up an optimized virtual environment instantly:
-
-```bash
-uv venv
-```
-
-#### Activate the environment:
-
-```bash
-# macOS/Linux
-source .venv/bin/activate
-
-# Windows
-.venv\Scripts\activate
-```
-
-#### Install the project packages:
-
-```bash
+```sh
 uv sync
 ```
 
-`uv sync` builds the Rust extension. Rebuild after editing Rust with `uv sync --reinstall-package chess-bot`.
+After changing Rust code, rebuild the extension with `uv sync --reinstall-package chess-bot`.
 
----
+## Play against the bot
 
-### Method 2: Containerized Setup (Using Docker)
-If you prefer to keep your host machine clean or want a drop-in environment where everything "just works," you can use the provided multi-stage Dockerfile.
-
-#### Build the Docker Image:
-From the root of the repository, build the optimized slim image:
-
-```bash
-docker build -t chess-bot .
-```
-#### Access the Interactive Docker Shell
-To hop inside the container and manually interact with the files, run tests, or execute arbitrary Python scripts:
-
-```bash
-docker run --gpus all -it chess-bot /bin/bash
-```
-Once inside the shell, the virtual environment is already loaded into your PATH, so you can run Python scripts directly (e.g., python your_script.py).
-
-## Search performance test
-
-Run this opt-in benchmark from the repository root in PowerShell. It uses the latest RL checkpoint by default and writes one CSV row per position, depth, batch size, repeat, and device. The CSV includes wall-clock time, neural-network calls and positions, pruning counts, and the selected move. The benchmark has no timing thresholds and is excluded from unittest discovery.
-
-```powershell
-uv run python -m tests.benchmark_search --device all --depths 2 3 --batch-sizes 1 8 16 32 512 --output search_benchmark.csv
-```
-
-Use `--device cpu` or `--device cuda` for a single device. With `all`, the benchmark runs on CPU and also uses CUDA when available. `--checkpoint` selects a specific checkpoint, and `--repeats` sets the number of measurements per configuration (default 3).
-
-Launch the game and set the device, maximum depth, and batch size under **Search settings**. Use **Load checkpoint** to select a model.
-
-```powershell
+```sh
 uv run python play.py
 ```
+
+Tkinter opens and loads `final.pt` from the repository root. Under **Search settings**, set the depth, batch size, or device and click **Apply**. Use **Load checkpoint** to switch models. The app offers CUDA when PyTorch detects it.
+
+## Train the value model
+
+Start with supervised pretraining. It reads Parquet files in `dataset/` and downloads the Lichess dataset from Kaggle if the files are absent. It writes epoch checkpoints and `checkpoints/checkpoint_supervised_final.pt`.
+
+```sh
+uv run python -m agent.train_supervised
+```
+
+Start reinforcement learning through self-play. It loads the final supervised weights when available and starts from fresh weights otherwise. It saves periodic checkpoints under `checkpoints/` and writes `training_curves.png` once it has loss data to plot.
+
+```sh
+uv run python -m agent.train_rl
+```
+
+Resume from an RL checkpoint by passing its path.
+
+```sh
+uv run python -m agent.train_rl --resume checkpoints/checkpoint_ep_250.pt
+```
+
+[Training and checkpoint details](docs/training.md)
+
+## Run the tests
+
+```sh
+uv run python -m unittest discover -s tests -v
+```
+
+To exercise the trained engine without opening the GUI, run the short CPU benchmark. It loads `final.pt` and writes search timings, model calls, evaluated positions, pruning counts, and selected moves to a CSV.
+
+```sh
+uv run python -m tests.benchmark_search --device cpu --depths 1 --batch-sizes 8 --repeats 1 --output search_benchmark.csv
+```
+
+Use `--checkpoint` to choose another model. The benchmark also accepts multiple depths and batch sizes, and `--device all` includes CUDA when available.

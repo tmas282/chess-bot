@@ -184,23 +184,25 @@ class TestMinimaxSearch(unittest.TestCase):
             self.assertAlmostEqual(res.score, -ChessEnvironment.WIN_REWARD, places=4)
 
     def test_forced_mate_in_2_and_faster_mate_preference(self) -> None:
+        agent = ValueIterationAgent(model=ConstantMockModel(0.0), device="cpu", gamma=0.99)
         # Unique forced mate-in-2 (3 plies): 1. Qe8+ Rxe8 2. Rxe8#
         mate_in_2 = chess.Board("2r3k1/5ppp/8/8/8/8/4Q3/4R1K1 w - - 0 1")
-        res = MinimaxSearch(self.agent, depth=3, batch_size=256).search(mate_in_2)
+        res = MinimaxSearch(agent, depth=3, batch_size=256).search(mate_in_2)
         self.assertEqual(mate_in_2.san(res.best_move), "Qe8+")
-        expected_mate2_score = (self.agent.gamma ** 2) * ChessEnvironment.WIN_REWARD
+        expected_mate2_score = (agent.gamma ** 2) * ChessEnvironment.WIN_REWARD
         self.assertAlmostEqual(res.score, expected_mate2_score, places=4)
 
         # If both mate-in-1 (Re8#) and other moves exist, depth 3 must strictly prefer mate-in-1 (+1.0)
         mate_1 = chess.Board("6k1/5ppp/8/8/8/8/6P1/4R1K1 w - - 0 1")
-        res_fast = MinimaxSearch(self.agent, depth=3, batch_size=256).search(mate_1)
+        res_fast = MinimaxSearch(agent, depth=3, batch_size=256).search(mate_1)
         self.assertEqual(mate_1.san(res_fast.best_move), "Re8#")
         self.assertAlmostEqual(res_fast.score, ChessEnvironment.WIN_REWARD, places=4)
 
     def test_stalemate_avoidance_and_seeking(self) -> None:
         # Classic stalemate trap: White Kf6, Qg5; Black Kh8. Qg5-g6 is stalemate (0.0), Qg5-g7# is mate (+1.0).
         avoid_stalemate = chess.Board("7k/8/5K2/6Q1/8/8/8/8 w - - 0 1")
-        res_win = MinimaxSearch(self.agent, depth=2, batch_size=64).search(avoid_stalemate)
+        neutral = ValueIterationAgent(model=ConstantMockModel(0.0), device="cpu", gamma=0.99)
+        res_win = MinimaxSearch(neutral, depth=2, batch_size=64).search(avoid_stalemate)
         self.assertEqual(avoid_stalemate.san(res_win.best_move), "Qg7#")
         self.assertAlmostEqual(res_win.score, ChessEnvironment.WIN_REWARD, places=4)
 

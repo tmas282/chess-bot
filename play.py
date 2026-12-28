@@ -1,11 +1,7 @@
 from __future__ import annotations
 
-import glob
-import math
-import random
 import os
 import queue
-import re
 import textwrap
 import threading
 from time import perf_counter
@@ -14,7 +10,6 @@ from dataclasses import dataclass
 import torch
 
 from chess import chess
-from agent.environment import ChessEnvironment
 from agent.search import MinimaxSearch, SearchResult
 from agent.value_agent import ValueIterationAgent
 from agent.value_vit import ValueViT
@@ -53,7 +48,7 @@ CHECK_SQ = "#E05252"
 SQUARE_SIZE = 72
 BOARD_PX = SQUARE_SIZE * 8
 
-_EPISODE_RE = re.compile(r"checkpoint_ep_(\d+)\.pt$")
+DEFAULT_CHECKPOINT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "final.pt")
 
 
 @dataclass
@@ -71,28 +66,6 @@ class RLBot:
     @property
     def tag(self) -> str:
         return f"RL Final ({os.path.basename(self.checkpoint_path)}, ep {self.episode}, d={self.searcher.depth})"
-
-
-def find_final_rl(checkpoint_dir: str = "checkpoints") -> str:
-    """Finds the highest-episode RL checkpoint (falling back to checkpoint_interrupted.pt)."""
-    ep_candidates: list[tuple[int, float, str]] = []
-    for path in glob.glob(os.path.join(checkpoint_dir, "checkpoint_ep_*.pt")):
-        match = _EPISODE_RE.search(os.path.basename(path))
-        if match:
-            ep_candidates.append((int(match.group(1)), os.path.getmtime(path), path))
-
-    if ep_candidates:
-        ep_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        return ep_candidates[0][2]
-
-    interrupted_path = os.path.join(checkpoint_dir, "checkpoint_interrupted.pt")
-    if os.path.isfile(interrupted_path):
-        return interrupted_path
-
-    raise FileNotFoundError(
-        f"No RL checkpoints found in '{checkpoint_dir}' "
-        "(expected checkpoint_ep_*.pt or checkpoint_interrupted.pt)"
-    )
 
 
 def load_rl_bot(
@@ -202,17 +175,6 @@ class PlayChessGUI:
         self.depth_var = tk.StringVar(value=str(self.bot.searcher.depth))
         self.batch_size_var = tk.StringVar(value=str(self.bot.searcher.batch_size))
         self.device_var = tk.StringVar(value=self.bot.searcher.agent.device.type)
-        self.gamma_var = tk.StringVar(value=str(self.bot.searcher.gamma))
-        self.win_reward_var = tk.StringVar(value=str(self.bot.searcher.win_reward))
-        self.claim_draw_var = tk.BooleanVar(value=self.bot.searcher.claim_draw)
-        self.top_k_var = tk.StringVar(value="0")
-        self.max_plies_var = tk.StringVar(value=str(ChessEnvironment.CLIP_THRESHOLD))
-        self.opening_plies_var = tk.StringVar(value="0")
-        self.seed_var = tk.StringVar(value="42")
-        self.max_plies = ChessEnvironment.CLIP_THRESHOLD
-        self.opening_plies = 0
-        self.seed = 42
-        self.top_k = 0
         self.last_candidates = []
         self.fen_var = tk.StringVar()
         self.displayed_fen: str | None = None
@@ -254,30 +216,20 @@ class PlayChessGUI:
         fields = (
             ("Max depth", self.depth_var),
             ("Batch size", self.batch_size_var),
-            ("Discount (gamma)", self.gamma_var),
-            ("Win reward", self.win_reward_var),
-            ("Top candidates", self.top_k_var),
-            ("Max game plies", self.max_plies_var),
-            ("Random opening plies", self.opening_plies_var),
-            ("Opening seed", self.seed_var),
         )
-        for index, (label, variable) in enumerate(fields):
-            row, pair = divmod(index, 2)
+        for pair, (label, variable) in enumerate(fields):
             column = pair * 2
-            ttk.Label(settings, text=label).grid(row=row, column=column, sticky="w", padx=3)
-            ttk.Entry(settings, textvariable=variable, width=7).grid(row=row, column=column + 1)
+            ttk.Label(settings, text=label).grid(row=0, column=column, sticky="w", padx=3)
+            ttk.Entry(settings, textvariable=variable, width=7).grid(row=0, column=column + 1)
         devices = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
-        ttk.Label(settings, text="Device").grid(row=4, column=0, sticky="w", padx=3)
+        ttk.Label(settings, text="Device").grid(row=1, column=0, sticky="w", padx=3)
         ttk.Combobox(settings, textvariable=self.device_var, values=devices, state="readonly", width=7).grid(
-            row=4, column=1
-        )
-        ttk.Checkbutton(settings, text="Claim draws", variable=self.claim_draw_var).grid(
-            row=4, column=2, columnspan=2, sticky="w"
+            row=1, column=1
         )
         self.apply_settings_btn = ttk.Button(settings, text="Apply", command=self._apply_settings)
-        self.apply_settings_btn.grid(row=5, column=0, sticky="w", pady=(6, 0))
+        self.apply_settings_btn.grid(row=2, column=0, sticky="w", pady=(6, 0))
         self.checkpoint_btn = ttk.Button(settings, text="Load checkpoint", command=self._load_checkpoint)
-        self.checkpoint_btn.grid(row=5, column=2, columnspan=2, pady=(6, 0))
+        self.checkpoint_btn.grid(row=2, column=2, columnspan=2, pady=(6, 0))
         self.candidates_label = ttk.Label(sidebar, wraplength=410)
         self.candidates_label.pack(fill="x")
 
@@ -313,22 +265,10 @@ class PlayChessGUI:
         try:
             depth = int(self.depth_var.get())
             batch_size = int(self.batch_size_var.get())
-            gamma = float(self.gamma_var.get())
-            win_reward = float(self.win_reward_var.get())
-            top_k = int(self.top_k_var.get())
-            max_plies = int(self.max_plies_var.get())
-            opening_plies = int(self.opening_plies_var.get())
-            seed = int(self.seed_var.get())
             if depth < 1:
                 raise ValueError("Max depth must be positive.")
-            if batch_size < 1 or max_plies < 1:
-                raise ValueError("Batch size and max game plies must be positive.")
-            if not 0 < gamma <= 1:
-                raise ValueError("Gamma must be in (0, 1].")
-            if not math.isfinite(win_reward) or win_reward <= 0:
-                raise ValueError("Win reward must be finite and positive.")
-            if top_k < 0 or opening_plies < 0:
-                raise ValueError("Top candidates and random opening plies must be nonnegative.")
+            if batch_size < 1:
+                raise ValueError("Batch size must be positive.")
             device = torch.device(self.device_var.get())
             if device.type != self.bot.searcher.agent.device.type:
                 self.bot = load_rl_bot(
@@ -340,14 +280,6 @@ class PlayChessGUI:
             searcher = self.bot.searcher
             searcher.depth = depth
             searcher.batch_size = batch_size
-            searcher.gamma = gamma
-            searcher.win_reward = win_reward
-            searcher.claim_draw = self.claim_draw_var.get()
-            self.top_k = top_k
-            self.max_plies = max_plies
-            self.opening_plies = opening_plies
-            self.seed = seed
-            self.last_candidates = []
         except (ValueError, RuntimeError, OSError) as exc:
             self.device_var.set(self.bot.searcher.agent.device.type)
             self.status_text = str(exc)
@@ -379,9 +311,6 @@ class PlayChessGUI:
         except Exception as exc:
             messagebox.showerror("Could not load chess model", str(exc), parent=self.root)
             return
-        bot.searcher.gamma = current.gamma
-        bot.searcher.win_reward = current.win_reward
-        bot.searcher.claim_draw = current.claim_draw
         self.bot = bot
         self.status_text = f"Loaded {os.path.basename(path)}"
         self.last_candidates = []
@@ -417,16 +346,8 @@ class PlayChessGUI:
         self.selected_square = None
         self.legal_targets = {}
 
-        if board is None:
-            board = chess.Board()
-            rng = random.Random(self.seed + game_idx - 1)
-            for _ in range(self.opening_plies):
-                if board.outcome(claim_draw=self.bot.searcher.claim_draw) is not None:
-                    break
-                board.push(rng.choice(list(board.legal_moves)))
-            board = board.copy(stack=False)
-        self.board = board
-        self.initial_fen = board.fen()
+        self.board = chess.Board() if board is None else board
+        self.initial_fen = self.board.fen()
         self.fen_var.set(self.initial_fen)
         self.played_moves = []
         self.last_move = None
@@ -479,8 +400,6 @@ class PlayChessGUI:
         outcome = self.board.outcome(claim_draw=self.bot.searcher.claim_draw)
         if outcome is not None:
             return outcome.result(), outcome.reason
-        if len(self.played_moves) >= self.max_plies:
-            return "1/2-1/2", "Max plies reached"
         return "*", "Interrupted"
 
     def _current_pgn(self) -> str:
@@ -662,7 +581,7 @@ class PlayChessGUI:
 
         def worker() -> None:
             try:
-                result = self.bot.searcher.search(board_snapshot, top_k=self.top_k)
+                result = self.bot.searcher.search(board_snapshot, top_k=3)
             except Exception as exc:
                 result = exc
 
@@ -868,22 +787,13 @@ class PlayChessGUI:
 
 def main() -> None:
     import tkinter as tk
-    from tkinter import filedialog, messagebox
+    from tkinter import messagebox
 
     root = tk.Tk()
     root.withdraw()
     try:
-        try:
-            checkpoint = find_final_rl()
-        except FileNotFoundError:
-            checkpoint = filedialog.askopenfilename(
-                parent=root, title="Select a chess model checkpoint", filetypes=[("PyTorch checkpoints", "*.pt")]
-            )
-            if not checkpoint:
-                root.destroy()
-                return
         bot = load_rl_bot(
-            checkpoint,
+            DEFAULT_CHECKPOINT,
             depth=MinimaxSearch.DEFAULT_DEPTH,
             batch_size=MinimaxSearch.DEFAULT_BATCH_SIZE,
             device=get_device(),

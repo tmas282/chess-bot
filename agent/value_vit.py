@@ -57,7 +57,7 @@ class ValueViT(nn.Module):
     - Output: Tensor of shape (B, 1) representing unbounded White-centric expected return
     """
     def __init__(self, img_size=8, in_channels=17, patch_size=1, embed_dim=256,
-        num_heads=8, depth=4, mlp_dim=512):
+        num_heads=16, depth=8, mlp_dim=256):
         super().__init__()
         self.patch_embedding = PatchEmbedding(patch_size, in_channels, embed_dim)
         self.pos_encoding = PositionalEncoding(embed_dim, (img_size // patch_size) ** 2)
